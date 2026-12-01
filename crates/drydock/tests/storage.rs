@@ -112,11 +112,16 @@ async fn read_only_is_refused_where_not_honoured() {
 }
 
 // Two mounts at one target in a provision are refused, even under a label
-// that names an environment: the request is checked before the label is.
+// that names an environment: the request is checked before the label is. A
+// target is a normal path, so one target has one spelling.
 #[tokio::test]
 async fn one_target_takes_one_mount() {
     let h = Harness::start(json!({"storage": [declared("volume", &["provision"], false)]}), json!({})).await;
     refused(h.provision("x", json!([volume("v", "/v", false), volume("w", "/v", false)])).await, &["/v"]);
+    for target in ["/v/", "//v", "/./v", "/w/../v"] {
+        let (status, body) = h.provision("x", json!([volume("v", "/v", false), volume("w", target, false)])).await;
+        assert_eq!(status, 422, "{target}: {body}");
+    }
     h.made("y", json!([])).await;
     refused(h.provision("y", json!([volume("v", "/v", false), volume("w", "/v", false)])).await, &["/v"]);
 }

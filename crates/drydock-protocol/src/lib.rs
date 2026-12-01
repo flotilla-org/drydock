@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 pub mod openapi;
 pub mod service;
 pub mod validation;
-pub use validation::{Cidr, HostAddress, Port, Timestamp};
+pub use validation::{Cidr, HostAddress, Port, Timestamp, is_normal_path};
 
 /// Increment when making an incompatible wire change. A mismatch is not ready.
 pub const PROTOCOL_VERSION: &str = "17";
@@ -625,7 +625,7 @@ impl std::fmt::Display for Storage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Mount {
     pub storage: Storage,
-    #[serde(deserialize_with = "validation::absolute_path")]
+    #[serde(deserialize_with = "validation::normal_path")]
     #[schema(pattern = "^/")]
     pub target: String,
     #[serde(default)]
