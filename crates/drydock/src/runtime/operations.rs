@@ -226,6 +226,9 @@ impl ProviderApi for Runtime {
     }
     async fn detach(&self, p: &str, id: &str, target: &str) -> ApiResult<()> {
         let instance = self.instance(p).await?;
+        if !target.starts_with('/') {
+            return Err(refused(format!("a mount's target is an absolute path, not {target:?}")).into());
+        }
         if !instance.capabilities.attaches_running() {
             return Err(refused(format!("{p} attaches and detaches storage only when it makes an environment")).into());
         }

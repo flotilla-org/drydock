@@ -111,11 +111,14 @@ async fn read_only_is_refused_where_not_honoured() {
     refused(h.provision("x", json!([volume("v", "/v", true)])).await, &["volume", "read-only"]);
 }
 
-// Two mounts at one target in a provision are refused.
+// Two mounts at one target in a provision are refused, even under a label
+// that names an environment: the request is checked before the label is.
 #[tokio::test]
 async fn one_target_takes_one_mount() {
     let h = Harness::start(json!({"storage": [declared("volume", &["provision"], false)]}), json!({})).await;
     refused(h.provision("x", json!([volume("v", "/v", false), volume("w", "/v", false)])).await, &["/v"]);
+    h.made("y", json!([])).await;
+    refused(h.provision("y", json!([volume("v", "/v", false), volume("w", "/v", false)])).await, &["/v"]);
 }
 
 // Storage the vendor does not have is the vendor's refusal, naming it; drydockd does not look first.
@@ -152,7 +155,8 @@ async fn attach_creates_repeats_and_conflicts() {
     );
 }
 
-// Detach answers 204 and the mount is gone; detaching nothing is a 404 naming the mount.
+// Detach answers 204 and the mount is gone; detaching nothing is a 404 naming
+// the mount, and a target that is not an absolute path is refused.
 #[tokio::test]
 async fn detach_removes_then_finds_nothing() {
     let h = Harness::start(json!({"storage": [declared("volume", &["provision", "running"], true)]}), json!({})).await;
@@ -161,6 +165,7 @@ async fn detach_removes_then_finds_nothing() {
     assert!(h.mounts(&id).await.is_empty());
     let (status, body) = h.detach(&id, "/v").await;
     assert_eq!((status, body["missing"].as_str()), (404, Some("mount")), "{body}");
+    refused(h.detach(&id, "v").await, &["absolute"]);
 }
 
 // A module that mounts nothing while running refuses detach without asking the vendor.
