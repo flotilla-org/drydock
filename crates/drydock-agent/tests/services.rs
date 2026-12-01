@@ -102,6 +102,24 @@ async fn a_failed_start_keeps_the_previous_log() {
     assert_eq!(std::fs::read(format!("{}.1", log.display())).unwrap(), b"first\n");
 }
 
+// A service runs as its user: as the one asked for where the agent may become
+// it, and refused where it may not.
+#[tokio::test]
+async fn a_service_runs_as_its_user() {
+    let h = harness(false, "test-build").await;
+    let root = rustix::process::getuid().is_root();
+    let (uid, gid) = if root { (65534, 65534) } else { (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw()) };
+    let user = Some(drydock_protocol::User { uid, gid });
+    let info = h.client.put_service("who", &Service { user, ..shell("echo \"$(id -u):$(id -g)\"") }).await.unwrap();
+    until("the service exited", async || h.client.service("who").await.unwrap().state != ServiceState::Running).await;
+    assert_eq!(std::fs::read_to_string(info.log.unwrap()).unwrap(), format!("{uid}:{gid}\n"));
+    if !root {
+        let user = Some(drydock_protocol::User { uid: 0, gid: 0 });
+        let refused = h.client.put_service("root", &Service { user, ..shell("true") }).await.unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+}
+
 // A service that ignores SIGTERM is killed once the grace runs out.
 #[tokio::test]
 async fn stopping_escalates_to_sigkill() {

@@ -2,8 +2,8 @@
 //! alone, at a Unix socket on this machine or over TLS with a client
 //! certificate. Each verb is the engine's own calls and each answer is what
 //! the engine said. Nothing runs on the engine's machine and nothing is
-//! mounted: the agent goes in through the archive call and runs through
-//! exec, whose connection the engine takes over.
+//! mounted but what a provision asks for: the agent goes in through the
+//! archive call and runs through exec, whose connection the engine takes over.
 //! API reference: https://docs.docker.com/reference/api/engine/version/v1.44/
 use crate::{
     kit::{
@@ -72,6 +72,8 @@ struct Info {
     containers_running: Option<u64>,
     #[serde(rename = "Warnings")]
     warnings: Option<Vec<String>>,
+    #[serde(rename = "SecurityOptions")]
+    security_options: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -93,6 +95,25 @@ struct Container {
     state: State,
     config: Option<Config>,
     host_config: Option<HostConfig>,
+    mounts: Option<Vec<EngineMount>>,
+}
+/// A mount as the engine reports it.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct EngineMount {
+    #[serde(rename = "Type")]
+    kind: String,
+    name: Option<String>,
+    source: Option<String>,
+    destination: String,
+    #[serde(rename = "RW")]
+    rw: bool,
+}
+/// A mount the container was created with.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Asked {
+    target: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -114,6 +135,7 @@ struct Config {
 #[serde(rename_all = "PascalCase")]
 struct HostConfig {
     network_mode: Option<String>,
+    mounts: Option<Vec<Asked>>,
 }
 /// A list row: the state is its name alone.
 #[derive(Deserialize)]
@@ -217,7 +239,7 @@ impl Module for DockerEngineModule {
             settings,
             api,
             endpoint,
-            stated: Mutex::new((Readiness::Unknown { reason: "Docker Engine has not been asked yet".into() }, None)),
+            stated: Mutex::new((Readiness::Unknown { reason: "Docker Engine has not been asked yet".into() }, None, None)),
         }))
     }
 }
@@ -228,8 +250,9 @@ pub struct DockerEngine {
     settings: Settings,
     api: Api,
     endpoint: Arc<Endpoint>,
-    /// What the engine last said of itself: whether it answered, and its platform.
-    stated: Mutex<(Readiness, Option<Platform>)>,
+    /// What the engine last said of itself: whether it answered, its
+    /// platform, and whether it remaps users.
+    stated: Mutex<(Readiness, Option<Platform>, Option<bool>)>,
 }
 
 /// An OCI platform from the engine's words, when they make one.
@@ -277,6 +300,34 @@ fn network_mode(request: &EgressRequest) -> Result<Option<&'static str>> {
         }
     }
 }
+/// A bind mount on the engine's machine, or an engine volume. The engine
+/// mounts only when it creates a container.
+fn storage() -> Vec<StorageDeclaration> {
+    let declared = |kind| StorageDeclaration {
+        kind,
+        attach: vec![Attach::Provision],
+        read_only: true,
+        shared: Some(Sharing { read_write: true, read_only: true }),
+    };
+    vec![declared(StorageKind::HostPath), declared(StorageKind::Volume)]
+}
+/// The mounts the engine reports of those the container was created with,
+/// leaving out the volumes an image's `VOLUME` made, which are its own disk.
+fn mounted(reported: Vec<EngineMount>, asked: &[Asked]) -> Vec<Mounted> {
+    let storage = |m: &EngineMount| match m.kind.as_str() {
+        "bind" => Some(Storage::HostPath { path: m.source.clone()? }),
+        "volume" => Some(Storage::Volume { name: m.name.clone()? }),
+        _ => None,
+    };
+    reported
+        .iter()
+        .filter(|m| asked.iter().any(|a| a.target == m.destination))
+        .filter_map(|m| {
+            let mount = Mount { storage: storage(m)?, target: m.destination.clone(), read_only: !m.rw };
+            Some(Mounted { mount, owner: None, others: None })
+        })
+        .collect()
+}
 fn egress_model() -> EgressModel {
     EgressModel {
         shapes: vec![EgressShape::Open, EgressShape::DenyAll],
@@ -319,6 +370,7 @@ impl DockerEngine {
             egress_policy: network.filter(|_| isolated),
             timestamp: None,
             vendor: Some(VendorState { state, reason: None, tags: labels }),
+            mounts: None,
         }
     }
     /// Inspect's row: the list row's words, with the exit code, the memory
@@ -336,18 +388,27 @@ impl DockerEngine {
             "exited" | "dead" => time(s.finished_at.as_deref()),
             _ => None,
         };
-        let network = v.host_config.and_then(|h| h.network_mode);
+        let (network, asked) = v.host_config.map_or((None, None), |h| (h.network_mode, h.mounts));
         let mut environment = self.environment(v.id.into(), s.status.into(), v.config.and_then(|c| c.labels), network);
         environment.timestamp = at;
+        environment.mounts = v.mounts.map(|reported| mounted(reported, asked.as_deref().unwrap_or_default()));
         if let Some(vendor) = &mut environment.vendor {
             vendor.reason = (!words.is_empty()).then(|| words.join(", "));
         }
         environment
     }
-    /// A process made by exec, as root, with stdin attached or stderr. Root is
-    /// uid 0 inside the container, which a user-namespaced engine maps to an
-    /// unprivileged uid on its machine.
-    async fn exec_create(&self, id: &str, argv: &[String], env: BTreeMap<&str, String>, stdin: bool, c: &Credentials) -> Result<String> {
+    /// A process made by exec, as `user`, with stdin attached or stderr. Root
+    /// is uid 0 inside the container, which a user-namespaced engine maps to
+    /// an unprivileged uid on its machine.
+    async fn exec_create(
+        &self,
+        id: &str,
+        argv: &[String],
+        env: BTreeMap<&str, String>,
+        stdin: bool,
+        user: &str,
+        c: &Credentials,
+    ) -> Result<String> {
         #[derive(Deserialize)]
         struct Made {
             #[serde(rename = "Id")]
@@ -356,7 +417,7 @@ impl DockerEngine {
         let env: Vec<String> = env.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
         let body = json!({
             "AttachStdin": stdin, "AttachStdout": true, "AttachStderr": !stdin, "Tty": false,
-            "Cmd": argv, "Env": env, "User": "0",
+            "Cmd": argv, "Env": env, "User": user,
         });
         let made: Made = self.api.call(Method::POST, self.container_url(id, &["exec"])?, Body::json(&body)?, c).await?;
         Ok(made.id.into())
@@ -396,6 +457,8 @@ impl Provider for DockerEngine {
                 tools_layer: ToolsLayer::Upload,
             }],
             quota: true,
+            storage: storage(),
+            remaps_users: self.stated.lock().unwrap_or_else(PoisonError::into_inner).2,
             ..remote
         }
     }
@@ -410,12 +473,16 @@ impl Provider for DockerEngine {
         self.stated.lock().unwrap_or_else(PoisonError::into_inner).0.clone()
     }
     /// The engine's own version answer: whether it answers, and the platform
-    /// it runs.
+    /// it runs; then its info, for whether it remaps users.
     async fn refresh_readiness(&self, c: &Credentials) {
-        let Ok(url) = self.url(&["version"]) else { return };
+        let (Ok(url), Ok(info)) = (self.url(&["version"]), self.url(&["info"])) else { return };
+        // A user-namespaced or rootless engine maps the guest's uids to others on its machine.
+        let remaps = |info: Info| {
+            info.security_options.map(|o| o.iter().flat_map(|o| o.split(',')).any(|part| matches!(part, "name=userns" | "name=rootless")))
+        };
         let stated = match self.api.get::<Version>(url, c).await {
-            Ok(v) => (Readiness::Ready, stated_platform(v.os, v.arch)),
-            Err(error) => (Readiness::Unknown { reason: error.to_string() }, self.platform()),
+            Ok(v) => (Readiness::Ready, stated_platform(v.os, v.arch), self.api.get(info, c).await.ok().and_then(remaps)),
+            Err(error) => (Readiness::Unknown { reason: error.to_string() }, self.platform(), None),
         };
         *self.stated.lock().unwrap_or_else(PoisonError::into_inner) = stated;
     }
@@ -486,6 +553,16 @@ impl Provider for DockerEngine {
         if let Some(mode) = network {
             host["NetworkMode"] = json!(mode);
         }
+        if !r.mounts.is_empty() {
+            let mounts = r.mounts.iter().map(|m| {
+                let (kind, source) = match &m.storage {
+                    Storage::HostPath { path } => ("bind", path),
+                    Storage::Volume { name } => ("volume", name),
+                };
+                json!({"Type": kind, "Source": source, "Target": m.target, "ReadOnly": m.read_only})
+            });
+            host["Mounts"] = json!(mounts.collect::<Vec<_>>());
+        }
         let body = json!({
             "Image": r.prepared.id, "Entrypoint": ["sleep"], "Cmd": ["infinity"], "Labels": labels, "HostConfig": host,
         });
@@ -541,7 +618,8 @@ impl Provider for DockerEngine {
     async fn inspect(&self, id: &str, c: &Credentials) -> Result<Environment> {
         Ok(self.inspected(self.container(id, c).await?))
     }
-    /// Removes a running container too, with its anonymous volumes.
+    /// Removes a running container too, with its anonymous volumes: named
+    /// volumes and bound paths stay.
     async fn destroy(&self, id: &str, c: &Credentials) -> Result<()> {
         let mut url = self.container_url(id, &[])?;
         url.query_pairs_mut().append_pair("force", "1").append_pair("v", "1");
@@ -553,7 +631,7 @@ impl Provider for DockerEngine {
     /// A process running the agent's bridge through exec, its stdin and
     /// stdout carried over the connection the engine takes over.
     async fn relay(&self, id: &str, c: &Credentials) -> Result<ByteStream> {
-        let exec = self.exec_create(id, &[AGENT.into(), "--bridge".into()], BTreeMap::new(), true, c).await?;
+        let exec = self.exec_create(id, &[AGENT.into(), "--bridge".into()], BTreeMap::new(), true, "0", c).await?;
         Ok(multiplexed(ENGINE, self.exec_start(&exec).await?))
     }
 }
@@ -569,7 +647,12 @@ impl Guest for DockerEngine {
         self.run_argv(id, &["sh".into(), "-c".into(), script.into()], env, c).await
     }
     async fn run_argv(&self, id: &str, argv: &[String], env: BTreeMap<&str, String>, c: &Credentials) -> Result<GuestOutput> {
-        let exec = self.exec_create(id, argv, env, false, c).await?;
+        self.run_as(id, argv, env, "0", c).await
+    }
+}
+impl DockerEngine {
+    async fn run_as(&self, id: &str, argv: &[String], env: BTreeMap<&str, String>, user: &str, c: &Credentials) -> Result<GuestOutput> {
+        let exec = self.exec_create(id, argv, env, false, user, c).await?;
         let deadline = Duration::from_secs(self.settings.exec_seconds);
         let mut output = GuestOutput::default();
         let read = async {
@@ -601,7 +684,8 @@ impl Guest for DockerEngine {
 #[async_trait]
 impl Exec for DockerEngine {
     async fn exec(&self, id: &str, r: ExecRequest, c: &Credentials) -> Result<ByteStream> {
-        Guest::exec(self, id, r, c).await
+        let user = r.user.map_or_else(|| "0".to_owned(), String::from);
+        Ok(self.run_as(id, &r.command, BTreeMap::new(), &user, c).await?.success(ENGINE)?.into_stream())
     }
 }
 
@@ -659,7 +743,7 @@ mod tests {
 
     fn info(memory: Option<bool>, cpu: Option<bool>, warnings: &[&str]) -> Info {
         let warnings = Some(warnings.iter().map(|w| w.to_string()).collect());
-        Info { memory_limit: memory, swap_limit: None, cpu_cfs_quota: cpu, containers_running: None, warnings }
+        Info { memory_limit: memory, swap_limit: None, cpu_cfs_quota: cpu, containers_running: None, warnings, security_options: None }
     }
 
     // The progress stream's error entry is the pull's failure, whatever the status.
