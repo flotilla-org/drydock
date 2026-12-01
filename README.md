@@ -455,7 +455,8 @@ the module does not declare, a kind attached when its declaration does not
 allow it, and read-only of a kind that cannot honour it are refused (422) by
 drydockd, in a provision as on attach, before the module is asked. Storage the
 engine or vendor does not have, or will not share, is its own refusal, passed
-through. drydock creates, deletes and chowns no storage, keeps no record of
+through, unchecked: Docker Engine, for one, makes a named volume that does not
+exist rather than refuse it. drydock creates, deletes and chowns no storage, keeps no record of
 mounts and arbitrates no writers: an environment's `mounts` is what its engine
 or vendor reports, absent where the module cannot observe them, and destroy
 detaches without deleting. Whose filesystem `host_path` names is the

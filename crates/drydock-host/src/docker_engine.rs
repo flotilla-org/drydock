@@ -490,16 +490,22 @@ impl Provider for DockerEngine {
     /// it runs; then its info, for whether it remaps users.
     async fn refresh_readiness(&self, c: &Credentials) {
         let Ok(url) = self.url(&["version"]) else { return };
+        // A failed info keeps what the engine said before.
+        let known = self.stated.lock().unwrap_or_else(PoisonError::into_inner).remaps_users;
         let stated = match self.api.get::<Version>(url, c).await {
             Ok(v) => {
                 let info = match self.url(&["info"]) {
                     Ok(url) => self.api.get::<Info>(url, c).await.ok(),
                     Err(_) => None,
                 };
-                Stated { readiness: Readiness::Ready, platform: stated_platform(v.os, v.arch), remaps_users: info.and_then(remaps_users) }
+                Stated {
+                    readiness: Readiness::Ready,
+                    platform: stated_platform(v.os, v.arch),
+                    remaps_users: info.map_or(known, remaps_users),
+                }
             }
             Err(error) => {
-                Stated { readiness: Readiness::Unknown { reason: error.to_string() }, platform: self.platform(), remaps_users: None }
+                Stated { readiness: Readiness::Unknown { reason: error.to_string() }, platform: self.platform(), remaps_users: known }
             }
         };
         *self.stated.lock().unwrap_or_else(PoisonError::into_inner) = stated;
@@ -654,21 +660,9 @@ impl Provider for DockerEngine {
     }
 }
 
-/// The engine's exec takes an argv and env; its output is read until the
-/// process ends or `exec_seconds` pass, then its exit code is read.
-#[async_trait]
-impl Guest for DockerEngine {
-    fn vendor(&self) -> Vendor {
-        ENGINE
-    }
-    async fn run(&self, id: &str, script: &str, env: BTreeMap<&str, String>, c: &Credentials) -> Result<GuestOutput> {
-        self.run_argv(id, &["sh".into(), "-c".into(), script.into()], env, c).await
-    }
-    async fn run_argv(&self, id: &str, argv: &[String], env: BTreeMap<&str, String>, c: &Credentials) -> Result<GuestOutput> {
-        self.run_as(id, argv, env, "0", c).await
-    }
-}
 impl DockerEngine {
+    /// The engine's exec takes an argv, env and user; its output is read until
+    /// the process ends or `exec_seconds` pass, then its exit code is read.
     async fn run_as(&self, id: &str, argv: &[String], env: BTreeMap<&str, String>, user: &str, c: &Credentials) -> Result<GuestOutput> {
         let exec = self.exec_create(id, argv, env, false, user, c).await?;
         let deadline = Duration::from_secs(self.settings.exec_seconds);
@@ -697,6 +691,19 @@ impl DockerEngine {
         }
         output.note = Some("Docker Engine still states the command running after its output ended".into());
         Ok(output)
+    }
+}
+
+#[async_trait]
+impl Guest for DockerEngine {
+    fn vendor(&self) -> Vendor {
+        ENGINE
+    }
+    async fn run(&self, id: &str, script: &str, env: BTreeMap<&str, String>, c: &Credentials) -> Result<GuestOutput> {
+        self.run_argv(id, &["sh".into(), "-c".into(), script.into()], env, c).await
+    }
+    async fn run_argv(&self, id: &str, argv: &[String], env: BTreeMap<&str, String>, c: &Credentials) -> Result<GuestOutput> {
+        self.run_as(id, argv, env, "0", c).await
     }
 }
 #[async_trait]
