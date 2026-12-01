@@ -577,6 +577,15 @@ impl Provider for DockerEngine {
         if let Some(mode) = network {
             host["NetworkMode"] = json!(mode);
         }
+        // The engine would make a named volume it does not have, and drydock makes no storage.
+        for m in &r.mounts {
+            if let Storage::Volume { name } = &m.storage {
+                let found = self.api.get::<IgnoredAny>(self.url(&["volumes", name])?, c).await;
+                if kit::api::absent_on_not_found(found)?.is_none() {
+                    return Err(refused(format!("volume storage: Docker Engine has no volume {name}")).into());
+                }
+            }
+        }
         if !r.mounts.is_empty() {
             let mounts = r.mounts.iter().map(|m| {
                 let (kind, source) = match &m.storage {

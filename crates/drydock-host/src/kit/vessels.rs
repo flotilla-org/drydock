@@ -38,9 +38,6 @@ pub struct Record {
     /// Absent where the size is only what was asked for, holding the vessel to nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<Grant>,
-    /// The machine's paths the vessel was given, each at itself.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mounts: Vec<Mount>,
 }
 
 /// How the machine holds a vessel to its size.
@@ -112,35 +109,8 @@ pub trait Machine: Send + Sync + 'static {
     fn states_capacity(&self) -> bool {
         false
     }
-    /// Writes a vessel's record again, for a machine that takes mounts while running.
-    async fn rewrite(&self, _id: &str, _record: &Record, _: &Credentials) -> Result<()> {
-        Err(refused("this machine mounts no storage"))
-    }
-    /// The owner of each path, where the machine can read it.
-    async fn owners(&self, paths: &[&str]) -> Result<Vec<Option<Owner>>> {
-        Ok(vec![None; paths.len()])
-    }
 }
 
-/// A machine's paths, each at itself: a vessel sees the whole filesystem, and
-/// nothing between it and the machine can put a path anywhere else.
-pub fn host_paths() -> StorageDeclaration {
-    StorageDeclaration {
-        kind: StorageKind::HostPath,
-        attach: vec![Attach::Provision, Attach::Running],
-        read_only: false,
-        shared: Some(Sharing { read_write: true, read_only: false }),
-    }
-}
-fn check_mount(mount: &Mount) -> Result<()> {
-    match &mount.storage {
-        Storage::HostPath { path } if *path == mount.target => Ok(()),
-        Storage::HostPath { path } => {
-            Err(refused(format!("host_path storage: {path} can be mounted only at itself, not at {}", mount.target)))
-        }
-        other => Err(refused(format!("{} storage: the provider mounts none", other.kind()))),
-    }
-}
 pub fn not_found() -> ProtocolError {
     ProtocolError::not_found("unknown environment")
 }
@@ -237,24 +207,6 @@ impl<M: Machine> Vessels<M> {
         }
         self.machine.vessels(Some(id), c).await?.into_iter().find(|f| f.id == id).ok_or_else(not_found)
     }
-    /// The rows, with the mounts of a machine that takes them and each path's owner.
-    async fn environments(&self, found: Vec<Found>) -> Result<Vec<Environment>> {
-        if self.machine.capabilities().storage.is_empty() {
-            return Ok(found.into_iter().map(|f| self.environment(f)).collect());
-        }
-        let paths: Vec<&str> = found.iter().flat_map(|f| &f.record.mounts).map(|m| m.target.as_str()).collect();
-        let mut owners = if paths.is_empty() { vec![] } else { self.machine.owners(&paths).await? }.into_iter();
-        Ok(found
-            .into_iter()
-            .map(|f| {
-                let mounts = f.record.mounts.iter().map(|m| Mounted { mount: m.clone(), owner: owners.next().flatten(), others: None });
-                Environment { mounts: Some(mounts.collect()), ..self.environment(f) }
-            })
-            .collect())
-    }
-    async fn row(&self, found: Found) -> Result<Environment> {
-        Ok(self.environments(vec![found]).await?.remove(0))
-    }
     fn environment(&self, found: Found) -> Environment {
         let state = if found.running {
             Observation::Running
@@ -303,8 +255,7 @@ impl<M: Machine> Vessels<M> {
 impl<M: Machine> Provider for Vessels<M> {
     fn operations(&self) -> Operations<'_> {
         let quota = self.machine.states_capacity().then_some(self as &dyn QuotaOperation);
-        let mounts = self.machine.capabilities().attaches_running().then_some(self as &dyn Mounts);
-        Operations { suspend_resume: Some(self), quota, streams: Some(self), mounts, ..Default::default() }
+        Operations { suspend_resume: Some(self), quota, streams: Some(self), ..Default::default() }
     }
     fn capabilities(&self) -> Capabilities {
         Capabilities { carries: vec![CarriedKind::Unix], ..self.machine.capabilities() }
@@ -335,7 +286,7 @@ impl<M: Machine> Provider for Vessels<M> {
         // error, and a directory another label hashed to is never written over.
         match self.found(&id, c).await {
             Ok(found) if found.record.label.as_deref() == Some(r.label.as_str()) => {
-                return Ok(Provisioned::Existing(self.row(found).await?));
+                return Ok(Provisioned::Existing(self.environment(found)));
             }
             Ok(_) => {
                 return Err(
@@ -357,26 +308,22 @@ impl<M: Machine> Provider for Vessels<M> {
             )
             .into());
         }
-        for mount in &r.mounts {
-            check_mount(mount)?;
-        }
         let (size, grant) = self.machine.grant(&r.size, c).await?;
-        let record = Record { label: Some(r.label), size: Some(size), platform: Some(r.prepared.platform), grant, mounts: r.mounts };
+        let record = Record { label: Some(r.label), size: Some(size), platform: Some(r.prepared.platform), grant };
         self.machine.create(&id, &record, c).await?;
         let left = |error| ProvisionFailure::made(error, &self.name, &id);
         // Reads take no lock, so a list during this start can show the new vessel
         // as stopped.
         self.start(&id, &record, c).await.map_err(left)?;
-        let found = self.found(&id, c).await.map_err(left)?;
-        Ok(Provisioned::Created(self.row(found).await.map_err(left)?))
+        Ok(Provisioned::Created(self.environment(self.found(&id, c).await.map_err(left)?)))
     }
     async fn list(&self, c: &Credentials) -> Result<Vec<Environment>> {
         let mut found = self.machine.vessels(None, c).await?;
         found.sort_by(|a, b| a.id.cmp(&b.id));
-        self.environments(found).await
+        Ok(found.into_iter().map(|f| self.environment(f)).collect())
     }
     async fn inspect(&self, id: &str, c: &Credentials) -> Result<Environment> {
-        self.row(self.found(id, c).await?).await
+        Ok(self.environment(self.found(id, c).await?))
     }
     async fn destroy(&self, id: &str, c: &Credentials) -> Result<()> {
         if !valid_id(self.machine.prefix(), id) {
@@ -402,32 +349,6 @@ impl<M: Machine> Streams for Vessels<M> {
     async fn open(&self, endpoint: &Carried, _: &Credentials) -> Result<ByteStream> {
         let Carried::Unix(path) = endpoint;
         self.machine.open(Path::new(path)).await
-    }
-}
-
-/// A mount is a line in the vessel's record: the path is already there.
-#[async_trait]
-impl<M: Machine> Mounts for Vessels<M> {
-    async fn attach(&self, id: &str, mount: Mount, c: &Credentials) -> Result<bool> {
-        check_mount(&mount)?;
-        let _changing = self.lifecycle.lock().await;
-        let mut record = self.found(id, c).await?.record;
-        match record.mounts.iter().find(|m| m.target == mount.target) {
-            Some(held) if *held == mount => return Ok(false),
-            Some(_) => return Err(mount_conflict(&mount.target)),
-            None => record.mounts.push(mount),
-        }
-        self.machine.rewrite(id, &record, c).await.map(|()| true)
-    }
-    async fn detach(&self, id: &str, target: &str, c: &Credentials) -> Result<()> {
-        let _changing = self.lifecycle.lock().await;
-        let mut record = self.found(id, c).await?.record;
-        let before = record.mounts.len();
-        record.mounts.retain(|m| m.target != target);
-        if record.mounts.len() == before {
-            return Err(nothing_mounted(target));
-        }
-        self.machine.rewrite(id, &record, c).await
     }
 }
 

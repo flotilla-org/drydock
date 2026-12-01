@@ -10,9 +10,7 @@
 //! of the user's systemd manager, so stopping the unit ends everything the
 //! vessel started. Where the manager has the memory and cpu controllers
 //! delegated, the unit carries the vessel's limits; where it does not, the
-//! machine takes one vessel at a time, granted the whole machine. A vessel
-//! sees the machine's whole filesystem, so a mount is a path at itself,
-//! recorded beside the vessel, and its owner is the path's.
+//! machine takes one vessel at a time, granted the whole machine.
 use crate::{
     kit::{
         self,
@@ -303,7 +301,7 @@ impl Machine for SshHost {
         let facts = self.facts();
         let platforms = facts.as_ref().and_then(|f| f.platform.clone()).into_iter().collect();
         let root = facts.and_then(|f| f.root).map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-        Capabilities { quota: true, storage: vec![vessels::host_paths()], ..vessels::capabilities(platforms, root) }
+        Capabilities { quota: true, ..vessels::capabilities(platforms, root) }
     }
     fn ways_in(&self) -> Vec<WayIn> {
         vec![WayIn::Poll { interval_ms: POLL.as_millis() as u64 }]
@@ -380,12 +378,18 @@ impl Machine for SshHost {
         let mut file = tokio::fs::File::open(&build).await.map_err(build_error)?;
         let length = file.metadata().await.map_err(build_error)?.len().to_string();
         const UPLOAD_AGENT: &str = r#"umask 077 && mkdir -p "$1/opt/drydock" "$1/run/drydock" && cat > "$1/$2" && [ "$(wc -c < "$1/$2")" -eq "$3" ] && chmod 700 "$1/$2""#;
+        const WRITE_RECORD: &str = r#"umask 077 && cat > "$1/$2.new" && mv "$1/$2.new" "$1/$2""#;
+        let record = serde_json::to_vec(record).expect("record serializes");
         let made = async {
             let output = self.run(UPLOAD_AGENT, &[&dir, AGENT, &length], Some(&mut file)).await?;
             if !output.status.success() {
                 return Err(failed("uploading the agent", &output));
             }
-            self.rewrite(id, record, c).await
+            let output = self.run(WRITE_RECORD, &[&dir, RECORD], Some(&mut &record[..])).await?;
+            if !output.status.success() {
+                return Err(failed("writing the vessel's record", &output));
+            }
+            Ok(())
         }
         .await;
         if made.is_err() {
@@ -449,25 +453,6 @@ systemctl --user reset-failed "$u" 2>/dev/null
     }
     fn states_capacity(&self) -> bool {
         true
-    }
-    async fn rewrite(&self, id: &str, record: &Record, _: &Credentials) -> Result<()> {
-        const WRITE_RECORD: &str = r#"umask 077 && cat > "$1/$2.new" && mv "$1/$2.new" "$1/$2""#;
-        let record = serde_json::to_vec(record).expect("record serializes");
-        let output = self.run(WRITE_RECORD, &[&self.dir(id).await?, RECORD], Some(&mut &record[..])).await?;
-        if !output.status.success() {
-            return Err(failed("writing the vessel's record", &output));
-        }
-        Ok(())
-    }
-    async fn owners(&self, paths: &[&str]) -> Result<Vec<Option<Owner>>> {
-        const SCRIPT: &str = r#"for p; do stat -c '%u %g' -- "$p" 2>/dev/null || echo -; done"#;
-        let text = self.ok("reading the owners of mounted paths", SCRIPT, paths).await?;
-        let owner = |line: &str| {
-            let (uid, gid) = line.split_once(' ')?;
-            Some(Owner { uid: uid.parse().ok()?, gid: gid.parse().ok()? })
-        };
-        let mut lines = text.lines();
-        Ok(paths.iter().map(|_| lines.next().and_then(owner)).collect())
     }
     /// The machine's CPUs and memory, with the limits its running vessels are
     /// held to summed as in use. A vessel with the whole machine holds it all.

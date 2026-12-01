@@ -441,11 +441,11 @@ POST /v1/providers/feta-docker/environments
 {"label": "x", ..., "mounts": [{"storage": {"kind": "host_path", "path": "/home/robert/dev/wt/x"},
                                 "target": "/home/robert/dev/wt/x"}]}
 
-PUT /v1/providers/b1-ssh/environments/ssh-4be1c0d2e9f3/mounts
+PUT /v1/providers/b1/environments/b1-4be1c0d2e9f3/mounts
 {"storage": {"kind": "host_path", "path": "/srv/data"}, "target": "/srv/data", "read_only": false}
 201 {...as sent...}
 
-DELETE /v1/providers/b1-ssh/environments/ssh-4be1c0d2e9f3/mounts?target=/srv/data
+DELETE /v1/providers/b1/environments/b1-4be1c0d2e9f3/mounts?target=/srv/data
 204
 ```
 
@@ -455,9 +455,10 @@ the module does not declare, a kind attached when its declaration does not
 allow it, and read-only of a kind that cannot honour it are refused (422) by
 drydockd, in a provision as on attach, before the module is asked. Storage the
 engine or vendor does not have, or will not share, is its own refusal, passed
-through, unchecked: Docker Engine, for one, makes a named volume that does not
-exist rather than refuse it. drydock creates, deletes and chowns no storage, keeps no record of
-mounts and arbitrates no writers: an environment's `mounts` is what its engine
+through, unchecked, except where the engine would make what it lacks rather
+than refuse: Docker Engine's module looks a named volume up first. drydock
+creates, deletes and chowns no storage, keeps no record of mounts and
+arbitrates no writers: an environment's `mounts` is what its engine
 or vendor reports, absent where the module cannot observe them, and destroy
 detaches without deleting. Whose filesystem `host_path` names is the
 operator's `storage_host` for the instance, reported on its declaration. An
