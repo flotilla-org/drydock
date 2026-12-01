@@ -239,7 +239,11 @@ impl Module for DockerEngineModule {
             settings,
             api,
             endpoint,
-            stated: Mutex::new((Readiness::Unknown { reason: "Docker Engine has not been asked yet".into() }, None, None)),
+            stated: Mutex::new(Stated {
+                readiness: Readiness::Unknown { reason: "Docker Engine has not been asked yet".into() },
+                platform: None,
+                remaps_users: None,
+            }),
         }))
     }
 }
@@ -250,9 +254,13 @@ pub struct DockerEngine {
     settings: Settings,
     api: Api,
     endpoint: Arc<Endpoint>,
-    /// What the engine last said of itself: whether it answered, its
-    /// platform, and whether it remaps users.
-    stated: Mutex<(Readiness, Option<Platform>, Option<bool>)>,
+    stated: Mutex<Stated>,
+}
+/// What the engine last said of itself.
+struct Stated {
+    readiness: Readiness,
+    platform: Option<Platform>,
+    remaps_users: Option<bool>,
 }
 
 /// An OCI platform from the engine's words, when they make one.
@@ -328,6 +336,12 @@ fn mounted(reported: Vec<EngineMount>, asked: &[Asked]) -> Vec<Mounted> {
         })
         .collect()
 }
+/// Whether the engine says it maps the guest's uids to others on its machine:
+/// user-namespaced or rootless. Absent when its info does not say.
+fn remaps_users(info: Info) -> Option<bool> {
+    let options = info.security_options?;
+    Some(options.iter().flat_map(|o| o.split(',')).any(|part| matches!(part, "name=userns" | "name=rootless")))
+}
 fn egress_model() -> EgressModel {
     EgressModel {
         shapes: vec![EgressShape::Open, EgressShape::DenyAll],
@@ -340,7 +354,7 @@ fn egress_model() -> EgressModel {
 
 impl DockerEngine {
     fn platform(&self) -> Option<Platform> {
-        self.stated.lock().unwrap_or_else(PoisonError::into_inner).1.clone()
+        self.stated.lock().unwrap_or_else(PoisonError::into_inner).platform.clone()
     }
     fn url(&self, segments: &[&str]) -> Result<reqwest::Url> {
         self.api.url(segments)
@@ -458,7 +472,7 @@ impl Provider for DockerEngine {
             }],
             quota: true,
             storage: storage(),
-            remaps_users: self.stated.lock().unwrap_or_else(PoisonError::into_inner).2,
+            remaps_users: self.stated.lock().unwrap_or_else(PoisonError::into_inner).remaps_users,
             ..remote
         }
     }
@@ -470,19 +484,23 @@ impl Provider for DockerEngine {
     }
     /// Access is the endpoint's own; no credential is delivered.
     fn readiness(&self, _: &Credentials) -> Readiness {
-        self.stated.lock().unwrap_or_else(PoisonError::into_inner).0.clone()
+        self.stated.lock().unwrap_or_else(PoisonError::into_inner).readiness.clone()
     }
     /// The engine's own version answer: whether it answers, and the platform
     /// it runs; then its info, for whether it remaps users.
     async fn refresh_readiness(&self, c: &Credentials) {
-        let (Ok(url), Ok(info)) = (self.url(&["version"]), self.url(&["info"])) else { return };
-        // A user-namespaced or rootless engine maps the guest's uids to others on its machine.
-        let remaps = |info: Info| {
-            info.security_options.map(|o| o.iter().flat_map(|o| o.split(',')).any(|part| matches!(part, "name=userns" | "name=rootless")))
-        };
+        let Ok(url) = self.url(&["version"]) else { return };
         let stated = match self.api.get::<Version>(url, c).await {
-            Ok(v) => (Readiness::Ready, stated_platform(v.os, v.arch), self.api.get(info, c).await.ok().and_then(remaps)),
-            Err(error) => (Readiness::Unknown { reason: error.to_string() }, self.platform(), None),
+            Ok(v) => {
+                let info = match self.url(&["info"]) {
+                    Ok(url) => self.api.get::<Info>(url, c).await.ok(),
+                    Err(_) => None,
+                };
+                Stated { readiness: Readiness::Ready, platform: stated_platform(v.os, v.arch), remaps_users: info.and_then(remaps_users) }
+            }
+            Err(error) => {
+                Stated { readiness: Readiness::Unknown { reason: error.to_string() }, platform: self.platform(), remaps_users: None }
+            }
         };
         *self.stated.lock().unwrap_or_else(PoisonError::into_inner) = stated;
     }
@@ -744,6 +762,42 @@ mod tests {
     fn info(memory: Option<bool>, cpu: Option<bool>, warnings: &[&str]) -> Info {
         let warnings = Some(warnings.iter().map(|w| w.to_string()).collect());
         Info { memory_limit: memory, swap_limit: None, cpu_cfs_quota: cpu, containers_running: None, warnings, security_options: None }
+    }
+
+    // userns or rootless among the security options, each comma-separated, is
+    // a remapping engine; options without them are not; no options say nothing.
+    #[test]
+    fn remapping_is_read_from_security_options() {
+        let with = |options: Option<&[&str]>| Info {
+            security_options: options.map(|o| o.iter().map(|s| s.to_string()).collect()),
+            ..info(None, None, &[])
+        };
+        assert_eq!(remaps_users(with(Some(&["name=seccomp,profile=builtin", "name=userns"]))), Some(true));
+        assert_eq!(remaps_users(with(Some(&["name=seccomp,profile=builtin", "name=rootless,profile=x"]))), Some(true));
+        assert_eq!(remaps_users(with(Some(&["name=seccomp,profile=builtin"]))), Some(false));
+        assert_eq!(remaps_users(with(None)), None);
+    }
+
+    // Only the mounts a container was created with are its mounts: an
+    // image's anonymous volume is its own disk, and a tmpfs is no storage.
+    #[test]
+    fn mounts_are_those_asked_for() {
+        let reported: Vec<EngineMount> = serde_json::from_value(json!([
+            {"Type": "bind", "Source": "/home/w", "Destination": "/home/w", "RW": true},
+            {"Type": "volume", "Name": "cache", "Destination": "/cache", "RW": false},
+            {"Type": "volume", "Name": "0123abcd", "Destination": "/var/lib/data", "RW": true},
+            {"Type": "tmpfs", "Destination": "/tmp", "RW": true},
+        ]))
+        .unwrap();
+        let asked: Vec<Asked> = serde_json::from_value(json!([{"Target": "/home/w"}, {"Target": "/cache"}, {"Target": "/tmp"}])).unwrap();
+        let mounts: Vec<Mount> = mounted(reported, &asked).into_iter().map(|m| m.mount).collect();
+        assert_eq!(
+            mounts,
+            [
+                Mount { storage: Storage::HostPath { path: "/home/w".into() }, target: "/home/w".into(), read_only: false },
+                Mount { storage: Storage::Volume { name: "cache".into() }, target: "/cache".into(), read_only: true },
+            ]
+        );
     }
 
     // The progress stream's error entry is the pull's failure, whatever the status.
