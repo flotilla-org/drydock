@@ -1023,7 +1023,7 @@ impl Download {
         loop {
             match self.body.frame().await {
                 Some(Ok(frame)) => {
-                    // A body without a length ends with an empty frame.
+                    // Any body may carry an empty frame; one without a length ends with one.
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()
                     {

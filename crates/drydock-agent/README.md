@@ -257,7 +257,9 @@ control bodies are capped at 16 MiB, and nothing else is.
   an optional `Range: bytes=N-` (default 0) to the end, then each append
   within a fraction of a second, until the client closes it. The body ends
   cleanly once the path names a different inode, or nothing, or the file
-  shrinks below what was sent; the client re-stats and decides. A broken
+  shrinks below what was sent; the client re-stats and decides. Appends are
+  polled every 100 ms, so a truncation followed by regrowth past that point
+  within one poll (`copytruncate` rotation) is not seen. A broken
   connection is an error, not an end. An offset past the end is 416; a
   missing file and a non-regular one are refused as for any read.
 - Stat, list, remove, rename, symlink, mkdir and chmod/chown have their own

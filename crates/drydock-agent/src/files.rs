@@ -590,6 +590,7 @@ async fn read(path: &Path, headers: &HeaderMap, head: bool, follow: bool) -> Ref
     let stream = tokio_util::io::ReaderStream::with_capacity(file.take(length), 256 * 1024);
     Ok(response.body(Body::from_stream(stream)).unwrap())
 }
+const FOLLOW_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// The file's bytes from where it was opened, then each append, until the
 /// path names another file or the file shrinks below what was sent. Appends
 /// are noticed by polling, which works alike on every platform.
@@ -608,11 +609,11 @@ fn follow_file(
                 // Checked before reading, so bytes written before a
                 // replacement or truncation are still sent.
                 let same = tokio::fs::metadata(&path).await.is_ok_and(|now| (now.dev(), now.ino()) == opened);
-                let shrunk = file.metadata().await.map_or(true, |now| now.len() < sent);
+                let shrunk = !file.metadata().await.is_ok_and(|now| now.len() >= sent);
                 buffer.reserve(256 * 1024);
                 match file.read_buf(&mut buffer).await {
                     Ok(0) if !same || shrunk => return None,
-                    Ok(0) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                    Ok(0) => tokio::time::sleep(FOLLOW_POLL).await,
                     Ok(n) => return Some((Ok(buffer.split().freeze()), Some((file, sent + n as u64, buffer)))),
                     Err(error) => return Some((Err(error), None)),
                 }
