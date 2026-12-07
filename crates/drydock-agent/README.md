@@ -181,6 +181,8 @@ refused. Forward IDs are one percent-encoded route segment.
 | GET | `/control` | HTTP/1.1 `Upgrade: drydock-control`: 101, then the connection serves every route, HTTP/1.1 or HTTP/2 |
 | GET | `/events?since=<cursor>` | NDJSON `{ cursor, event }` lines from after `since`, held open for new ones |
 | GET / PUT | `/configuration` | Read / replace `Configuration`, with an `ETag`; PUT honours `If-Match` |
+| GET / PUT | `/configuration/environment` | Read / replace only `Configuration.environment`, with its own `ETag`; PUT honours `If-Match` and leaves capture alone |
+| PUT | `/configuration/egress` | Replace only `EgressConfiguration { egress, ca }`, leaving the environment |
 | GET / PUT / DELETE | `/forwards/inward/{id}` | Read / upsert / remove one `InwardForward { id, endpoint }`; GET `/forwards/inward` lists them |
 | CONNECT | `/forwards/inward/{id}/stream` | One byte stream to the forward's target; 200 once it is reached |
 | GET / PUT / DELETE | `/forwards/outward/{id}` | Read / upsert / remove one `OutwardForward { id, unix, tcp }`; GET `/forwards/outward` lists them |

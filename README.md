@@ -313,6 +313,11 @@ the record, and the agent uses the credential file already in the vessel. A
 provider must declare the `transparent_proxy` egress route; others are refused,
 naming the reason, as is a vessel whose platform is not Linux.
 
+Drydock writes only the agent's capture and trust bundle
+(`PUT /configuration/egress`). The vessel's environment belongs to whoever
+launched it, who writes it alone with `PUT /configuration/environment`
+(`Client::configure_environment`), so neither write undoes the other.
+
 ### Carried instances
 
 A provider instance can also be made while drydockd runs, for an engine that

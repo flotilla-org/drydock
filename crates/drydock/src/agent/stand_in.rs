@@ -26,7 +26,8 @@ pub struct Gateway {
     executable: PathBuf,
     /// Stands in for nft: it takes the capture table and installs nothing,
     /// so captured connections reach the agent only through its explicit
-    /// proxy port. Capture binds that port and the others on this host.
+    /// proxy port. Capture binds that port and the others on this host. The
+    /// last table it was given is left in `nft.rules` beside it.
     nft: PathBuf,
     fingerprint: String,
     platform: Platform,
@@ -64,7 +65,7 @@ impl Gateway {
         });
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&gateway.nft, "#!/bin/sh\n[ \"$1\" = list ] && exit 1\ncat >/dev/null\n")?;
+            std::fs::write(&gateway.nft, "#!/bin/sh\n[ \"$1\" = list ] && exit 1\ncat > \"$0.rules\"\n")?;
             std::fs::set_permissions(&gateway.nft, std::fs::Permissions::from_mode(0o755))?;
         }
         gateway.restart()?;

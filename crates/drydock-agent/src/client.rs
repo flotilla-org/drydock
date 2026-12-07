@@ -9,7 +9,7 @@ use drydock_transport::http::{self as link, BYTE_STREAM};
 use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::UnsyncBoxBody};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -445,7 +445,32 @@ impl Client {
         self.put_configuration(config, Some(etag)).await
     }
     async fn put_configuration(&self, config: Configuration, etag: Option<&str>) -> io::Result<String> {
-        if let Some(egress) = &config.egress {
+        self.check_egress(config.egress.as_ref())?;
+        self.put_tagged("/configuration", json_body(&config)?, etag).await
+    }
+    /// Replace the environment alone; capture is left as it is.
+    pub async fn configure_environment(&self, environment: &BTreeMap<String, String>) -> io::Result<String> {
+        self.put_tagged("/configuration/environment", json_body(environment)?, None).await
+    }
+    /// Replace the environment only if it still has `etag`.
+    pub async fn configure_environment_if(&self, environment: &BTreeMap<String, String>, etag: &str) -> io::Result<String> {
+        self.put_tagged("/configuration/environment", json_body(environment)?, Some(etag)).await
+    }
+    pub async fn environment(&self) -> io::Result<Tagged<BTreeMap<String, String>>> {
+        let response = self.link.send("GET", "/configuration/environment", &[], empty()).await?;
+        let etag = header(&response, "etag").unwrap_or_default();
+        Ok(Tagged { value: decode(response, "GET", "/configuration/environment").await?, etag })
+    }
+    /// Replace capture and its trust bundle alone; the environment is kept.
+    pub async fn configure_egress(&self, part: &crate::EgressConfiguration) -> io::Result<()> {
+        self.check_egress(part.egress.as_ref())?;
+        let headers = [("content-type", "application/json".to_owned())];
+        self.link.send("PUT", "/configuration/egress", &headers, json_body(part)?).await.map(drop)
+    }
+    /// Only this client follows captured connections, so it captures only to
+    /// an upstream registered on it.
+    fn check_egress(&self, egress: Option<&crate::Egress>) -> io::Result<()> {
+        if let Some(egress) = egress {
             check_id(&egress.upstream)?;
             if !self.targets.lock().unwrap().contains_key(&egress.upstream) {
                 return Err(crate::error::context(
@@ -455,12 +480,15 @@ impl Client {
                 ));
             }
         }
+        Ok(())
+    }
+    async fn put_tagged(&self, path: &str, body: RequestBody, etag: Option<&str>) -> io::Result<String> {
         let mut headers = vec![("content-type", "application/json".to_owned())];
         if let Some(etag) = etag {
             headers.push(("if-match", etag.to_owned()));
         }
-        let response = self.link.send("PUT", "/configuration", &headers, json_body(&config)?).await?;
-        header(&response, "etag").ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "configuration reply lacks an ETag"))
+        let response = self.link.send("PUT", path, &headers, body).await?;
+        header(&response, "etag").ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{path} reply lacks an ETag")))
     }
     pub async fn configuration(&self) -> io::Result<Tagged<Configuration>> {
         let response = self.link.send("GET", "/configuration", &[], empty()).await?;

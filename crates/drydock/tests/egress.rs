@@ -114,6 +114,12 @@ impl Harness {
     }
 
     /// An upstream CONNECT proxy on drydock's machine, and capture to it.
+    /// A connection of the vessel's own to its agent, beside drydock's.
+    async fn vessel_agent(&self) -> drydock_agent::Client {
+        let stream = tokio::net::UnixStream::connect(self.path("vessel/agent.sock")).await.unwrap();
+        drydock_agent::Client::connect(Box::new(stream), format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(BUILD))).await.unwrap()
+    }
+
     async fn capture(&self) -> (UnixListener, EgressCapture) {
         let upstream = self.path("proxy.sock");
         let listener = UnixListener::bind(&upstream).unwrap();
@@ -192,9 +198,7 @@ async fn a_crew_process_cannot_read_the_credential() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), CREDENTIAL);
     // Only a root agent can start a process as another user.
     if rustix::process::geteuid().is_root() {
-        let stream = tokio::net::UnixStream::connect(h.path("vessel/agent.sock")).await.unwrap();
-        let agent =
-            drydock_agent::Client::connect(Box::new(stream), format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(BUILD))).await.unwrap();
+        let agent = h.vessel_agent().await;
         let crew = drydock_agent::Exec {
             user: Some(User { uid: 65534, gid: 65534 }),
             ..drydock_agent::Exec::new("cat", vec![file.to_string_lossy().into_owned()])
@@ -221,6 +225,34 @@ async fn capture_is_put_again_after_the_agent_restarts() {
     assert_eq!(next_egress(&mut events).await, (true, None, false), "capture is put again");
     assert!(h.api.egress(PROVIDER, &h.id).await.unwrap().ready);
     proxied_connection_reaches(&upstream).await;
+}
+
+// The vessel's environment has another owner, which writes it through its own
+// connection to the agent: that write leaves capture's rules and upstream as
+// drydock put them.
+#[tokio::test]
+async fn an_environment_write_leaves_capture_in_place() {
+    let h = Harness::start().await;
+    let (upstream, set) = h.capture().await;
+    assert!(set.ready, "{set:?}");
+    let rules = std::fs::read_to_string(h.path("vessel/nft.rules")).unwrap();
+    assert!(rules.contains("redirect"), "{rules}");
+    let environment = [("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())].into();
+    h.vessel_agent().await.configure_environment(&environment).await.unwrap();
+    assert_eq!(std::fs::read_to_string(h.path("vessel/nft.rules")).unwrap(), rules);
+    proxied_connection_reaches(&upstream).await;
+}
+
+// Capture put after the environment was written leaves the environment.
+#[tokio::test]
+async fn an_egress_put_leaves_the_environment_in_place() {
+    let h = Harness::start().await;
+    let agent = h.vessel_agent().await;
+    let environment = [("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())].into();
+    let tag = agent.configure_environment(&environment).await.unwrap();
+    let (_upstream, set) = h.capture().await;
+    assert!(set.ready, "{set:?}");
+    assert_eq!(agent.environment().await.unwrap(), drydock_agent::Tagged { value: environment, etag: tag });
 }
 
 // A provider that does not declare the transparent proxy route cannot capture.

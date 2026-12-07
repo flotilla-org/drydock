@@ -1030,12 +1030,11 @@ async fn capture(client: &drydock_agent::Client, guest: &GuestLayout, entry: &Eg
             .await
             .map_err(|e| error(ExposureErrorCode::Refused, format!("write the proxy credential: {e}")))?;
     }
-    let configuration = drydock_agent::Configuration {
+    let part = drydock_agent::EgressConfiguration {
         egress: Some(drydock_agent::Egress { upstream: EGRESS_ID.into(), authorization: Some(guest.authorization.clone()) }),
         ca: entry.ca_pem.clone(),
-        ..drydock_agent::Configuration::default()
     };
-    client.configure(configuration).await.map(drop).map_err(|e| match secret {
+    client.configure_egress(&part).await.map_err(|e| match secret {
         // The agent refuses a credential file it cannot read, as after the
         // vessel restarted while drydock (and the credential) was away.
         None => error(ExposureErrorCode::Refused, format!("{e}; put egress again to give the vessel its credential")),
@@ -1045,7 +1044,7 @@ async fn capture(client: &drydock_agent::Client, guest: &GuestLayout, entry: &Eg
 
 /// Turn capture off and remove the credential file.
 async fn release(client: &drydock_agent::Client, guest: &GuestLayout) -> io::Result<()> {
-    client.configure(drydock_agent::Configuration::default()).await?;
+    client.configure_egress(&drydock_agent::EgressConfiguration::default()).await?;
     client.release_host_endpoint(EGRESS_ID);
     match client.remove(&guest.authorization, false).await {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
