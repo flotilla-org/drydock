@@ -4272,6 +4272,38 @@
                 "type": "boolean"
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "Server only: egress capture was set or turned off, or its `ready`\nchanged, as after the agent restarted and was configured again. Live\nonly, as an exposure's is: read `…/egress` for the current state.",
+            "required": [
+              "ready",
+              "kind"
+            ],
+            "properties": {
+              "error": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ExposureError"
+                  }
+                ]
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "egress"
+                ]
+              },
+              "ready": {
+                "type": "boolean"
+              },
+              "removed": {
+                "type": "boolean"
+              }
+            }
           }
         ]
       },

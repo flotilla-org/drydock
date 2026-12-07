@@ -450,7 +450,9 @@ impl Exposures {
             self.forget(p, id).await;
             return Err(Error::Protocol(ProtocolError::not_found("the environment no longer exists")));
         }
-        vessel.egress(&state).ok_or_else(|| Error::Transport("egress capture was not recorded".into()))
+        let capture = vessel.egress(&state).ok_or_else(|| Error::Transport("egress capture was not recorded".into()))?;
+        vessel.send(&self.shared, EventKind::Egress { ready: capture.ready, error: capture.error.clone(), removed: false });
+        Ok(capture)
     }
 
     pub(crate) async fn egress(&self, daemon: &Daemon, p: &str, id: &str) -> Result<EgressCapture, Error> {
@@ -478,6 +480,7 @@ impl Exposures {
             // A vessel that misses this is turned off when it is next re-established.
             let _ = vessel.capture(&self.shared, &mut state, &client).await;
         }
+        vessel.send(&self.shared, EventKind::Egress { ready: false, error: None, removed: true });
         Ok(())
     }
 
@@ -506,6 +509,9 @@ impl Exposures {
             .collect();
         for key in keys {
             vessel.notify(&self.shared, &key, false, None, true);
+        }
+        if state.record.egress.is_some() {
+            vessel.send(&self.shared, EventKind::Egress { ready: false, error: None, removed: true });
         }
     }
 }
@@ -705,8 +711,20 @@ impl Vessel {
     }
 
     fn notify(&self, shared: &Shared, key: &Key, ready: bool, error: Option<ExposureError>, removed: bool) {
-        let kind = EventKind::Exposure { direction: key.0, name: key.1.clone(), ready, error, removed };
+        self.send(shared, EventKind::Exposure { direction: key.0, name: key.1.clone(), ready, error, removed });
+    }
+    fn send(&self, shared: &Shared, kind: EventKind) {
         let _ = shared.events.send(Notice { provider: self.provider.clone(), id: self.id.clone(), label: self.label.clone(), kind });
+    }
+
+    /// Record capture's outcome, firing an event when `ready` changes or
+    /// capture was put on another agent process.
+    fn report_egress(&self, shared: &Shared, state: &mut State, status: Status, applied: bool) {
+        let was = state.egress.status.as_ref().map(Result::is_ok);
+        if was.is_some() && (was != Some(status.is_ok()) || applied && status.is_ok()) {
+            self.send(shared, EventKind::Egress { ready: status.is_ok(), error: status.clone().err(), removed: false });
+        }
+        state.egress.status = Some(status);
     }
 
     /// The event every set fires, whatever its outcome.
@@ -734,7 +752,7 @@ impl Vessel {
             self.report(shared, state, &key, Err(status.clone()));
         }
         if state.record.egress.is_some() {
-            state.egress.status = Some(Err(status));
+            self.report_egress(shared, state, Err(status), false);
         }
     }
 
@@ -831,7 +849,7 @@ impl Vessel {
         let status = capture(client, &shared.guest, &entry, state.egress.secret.as_ref()).await;
         let ready = status.is_ok();
         state.egress.boot = ready.then(|| boot.clone());
-        state.egress.status = Some(status);
+        self.report_egress(shared, state, status, true);
         if ready { Outcome::Ready } else { Outcome::Pending }
     }
 

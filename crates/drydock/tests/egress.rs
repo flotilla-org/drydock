@@ -8,7 +8,6 @@
 use drydock::{
     HostConnection,
     agent::stand_in::Gateway,
-    client::Client,
     config::Config,
     daemon::{Daemon, HostOption, ProviderApi, Seams},
     exposures::{GuestLayout, Timing},
@@ -58,15 +57,13 @@ struct Harness {
     dir: tempfile::TempDir,
     gateway: Arc<Gateway>,
     host: tokio::task::JoinHandle<()>,
-    server: tokio::task::JoinHandle<()>,
-    api: Client,
+    api: Arc<Daemon>,
     id: String,
     _ports: tokio::sync::MutexGuard<'static, ()>,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
         self.host.abort();
-        self.server.abort();
         self.gateway.stop();
     }
 }
@@ -78,17 +75,13 @@ impl Harness {
         let vessel = dir.path().join("vessel");
         std::fs::create_dir(&vessel).unwrap();
         let gateway = Gateway::start_as(&vessel, BUILD, Platform::new("linux", "amd64")).unwrap();
-        let reference = dir.path().join("reference.sock");
-        let socket = reference.clone();
+        // Bound before drydockd starts, so it is listening when drydockd connects.
+        let token = dir.path().join("token");
+        let server = rigging_http_serve::TcpServer::bind("127.0.0.1:0".parse().unwrap(), &token).await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
         let host = tokio::spawn(async move {
-            drydock_host::Host::new(drydock_host::reference::registry()).serve_unix(socket, std::future::pending()).await.unwrap();
+            drydock_host::Host::new(drydock_host::reference::registry()).serve_bound_tcp(server, std::future::pending()).await.unwrap();
         });
-        for _ in 0..200 {
-            if Client::unix(&reference).unwrap().hello().await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         let text = format!(
             "[providers.{PROVIDER}]\nmodule='reference'\ncredential={{env='PATH'}}\nimage='image@sha256:{a}'\n\
              settings={{agent=true, captures=true, poll_interval_ms=10, reach={{kind='ssh', endpoint='gateway.test:22', user='minted', host_key='ssh-ed25519 AAAA'}}}}\n\
@@ -109,20 +102,11 @@ impl Harness {
             timing: Timing { connect: Duration::from_secs(3), retry: Duration::from_millis(100), heartbeat: Duration::from_secs(3600) },
             ..Seams::new(Arc::new(Digests))
         };
-        let option = HostOption { optional: false, name: "rust".into(), connection: HostConnection::ExternalUnix { path: reference } };
-        let daemon = Daemon::start_with_seams(Config::parse(&text).unwrap(), &run, run.join("keys"), vec![option], seams).await.unwrap();
-        let api_socket = run.join("api.sock");
-        let (serving, path) = (daemon.clone(), api_socket.clone());
-        let server = tokio::spawn(async move { serving.serve(&path, std::future::pending()).await.unwrap() });
-        let api = Client::unix(&api_socket).unwrap();
-        for _ in 0..200 {
-            if api.hello().await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let id = daemon.launch(PROVIDER, &Default::default()).await.unwrap().id;
-        Self { dir, gateway, host, server, api, id, _ports: ports }
+        let option = HostOption { optional: false, name: "rust".into(), connection: HostConnection::External { url, token_file: token } };
+        // drydockd's own API, called in process: the routes are thin over it.
+        let api = Daemon::start_with_seams(Config::parse(&text).unwrap(), &run, run.join("keys"), vec![option], seams).await.unwrap();
+        let id = api.launch(PROVIDER, &Default::default()).await.unwrap().id;
+        Self { dir, gateway, host, api, id, _ports: ports }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -228,19 +212,14 @@ async fn capture_is_put_again_after_the_agent_restarts() {
     let h = Harness::start().await;
     let (upstream, set) = h.capture().await;
     assert!(set.ready, "{set:?}");
-    // The supervisor's first pass follows the put; let it finish, so that
-    // only the restart can bring it round again.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let before = h.gateway.dials();
+    // The supervisor's first pass is queued on the vessel's state behind
+    // the put, so this read waits for it: only the restart can bring the
+    // supervisor round again.
+    h.api.egress(PROVIDER, &h.id).await.unwrap();
+    let mut events = ProviderApi::observe(&*h.api, None).await.unwrap();
     h.gateway.restart().unwrap();
-    let (api, id, gateway) = (h.api.clone(), h.id.clone(), h.gateway.clone());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !(gateway.dials() > before && api.egress(PROVIDER, &id).await.is_ok_and(|e| e.ready)) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("capture is put again");
+    assert_eq!(next_egress(&mut events).await, (true, None, false), "capture is put again");
+    assert!(h.api.egress(PROVIDER, &h.id).await.unwrap().ready);
     proxied_connection_reaches(&upstream).await;
 }
 
@@ -256,6 +235,22 @@ async fn a_provider_that_does_not_declare_capture_is_refused() {
     let refused = h.api.put_egress(PLAIN, &h.id, &request).await;
     let Err(drydock::client::Error::Protocol(ProtocolError::Refused { reason })) = refused else { panic!("{refused:?}") };
     assert!(reason.contains("transparent_proxy"), "{reason}");
+}
+
+/// The next egress event on the stream.
+async fn next_egress(events: &mut drydock::api::ObservationStream) -> (bool, Option<ExposureError>, bool) {
+    use futures::StreamExt;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let ObserveRecord::Event { event } = events.next().await.unwrap().unwrap()
+                && let EventKind::Egress { ready, error, removed } = event.event
+            {
+                return (ready, error, removed);
+            }
+        }
+    })
+    .await
+    .expect("an egress event")
 }
 
 fn walk(directory: &std::path::Path) -> Vec<PathBuf> {

@@ -300,7 +300,9 @@ agent's private directory, and the agent sends it as Basic
 explicit proxy at `http://127.0.0.1:15002` (whose clients' own credential it
 replaces, and which then carries only CONNECT) and the agent's own fetches.
 Drydock holds the credential in memory only: no reply, read, event or record
-carries it. The reply has `ready` and an `error` as an exposure's does.
+carries it. The reply has `ready` and an `error` as an exposure's does, and
+`/v1/events` carries a live-only `egress` event when capture is set, turned
+off (`"removed": true`), put on a new agent process, or its `ready` changes.
 
 The capture is recorded beside the vessel's exposures and re-established as
 they are. A new agent process (an upgrade, a crash and restart) has no capture

@@ -32,6 +32,8 @@ const FIRST: u32 = u32::from_be_bytes([198, 18, 0, 0]);
 const CAPACITY: u32 = 1 << 17;
 pub(crate) const RESERVED_PORTS: [u16; 3] = [DNS_PORT, CAPTURE_PORT, PROXY_PORT];
 const MAX_CONNECTIONS: usize = 128;
+/// How long an upstream may take to answer a CONNECT before the connection fails.
+const CONNECT_RESPONSE_DEADLINE: Duration = Duration::from_secs(30);
 const MAX_DNS_QUERY: usize = 4096;
 /// The tools layer's nft first, then the image's own.
 const NFT: [&str; 4] = ["/opt/drydock/bin/nft", "/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"];
@@ -185,7 +187,7 @@ pub(crate) async fn connect(remote: &mut ByteStream, authority: &str, credential
     }
     request.push_str("\r\n");
     remote.write_all(request.as_bytes()).await?;
-    let head = tokio::time::timeout(Duration::from_secs(30), read_head(remote, "CONNECT response"))
+    let head = tokio::time::timeout(CONNECT_RESPONSE_DEADLINE, read_head(remote, "CONNECT response"))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "CONNECT response timed out"))??;
     let mut lines = head.split(|b| *b == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
