@@ -5,12 +5,14 @@ use drydock_protocol::User;
 use tokio::process::Command;
 
 /// Run `command` as `user`, if named, without `CAP_NET_ADMIN`. Where the
-/// agent does not hold the capability, this only sets the user.
+/// agent neither holds the capability nor could drop it, this only sets the
+/// user.
 pub(crate) fn confine(command: &mut Command, user: Option<User>) {
     #[cfg(target_os = "linux")]
-    if holds_net_admin() {
+    if can_pass_on_net_admin() {
         // SAFETY: the closure makes only raw syscalls, through rustix and
         // libc, and allocates nothing, so it is safe between fork and exec.
+        // Any change to it must keep it that way.
         unsafe {
             command.pre_exec(move || {
                 drop_net_admin()?;
@@ -27,9 +29,17 @@ pub(crate) fn confine(command: &mut Command, user: Option<User>) {
     }
 }
 
+/// Whether a child could end up with `CAP_NET_ADMIN`: the agent holds it, or
+/// it is in the bounding set, where a root child regains it on exec, and the
+/// agent may drop it from there. An agent with neither has nothing to pass on
+/// that it could take away.
 #[cfg(target_os = "linux")]
-fn holds_net_admin() -> bool {
-    rustix::thread::capabilities(None).is_ok_and(|sets| sets.permitted.contains(rustix::thread::CapabilitySet::NET_ADMIN))
+fn can_pass_on_net_admin() -> bool {
+    use rustix::thread::{CapabilitySet, capabilities, capability_is_in_bounding_set};
+    capabilities(None).is_ok_and(|sets| {
+        sets.permitted.contains(CapabilitySet::NET_ADMIN)
+            || (sets.effective.contains(CapabilitySet::SETPCAP) && capability_is_in_bounding_set(CapabilitySet::NET_ADMIN).unwrap_or(true))
+    })
 }
 
 /// Removed from the bounding set as well, so a root process cannot regain it
@@ -39,7 +49,7 @@ fn drop_net_admin() -> std::io::Result<()> {
     use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
     rustix::thread::remove_capability_from_bounding_set(CapabilitySet::NET_ADMIN)?;
     match rustix::thread::configure_capability_in_ambient_set(CapabilitySet::NET_ADMIN, false) {
-        // A kernel before 4.3 has no ambient set.
+        // A kernel before 4.3, which has no ambient set, refuses with EINVAL.
         Err(rustix::io::Errno::INVAL) | Ok(()) => {}
         Err(error) => return Err(error.into()),
     }
