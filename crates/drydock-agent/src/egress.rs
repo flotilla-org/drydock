@@ -221,9 +221,13 @@ async fn read_head(stream: &mut (impl tokio::io::AsyncRead + Unpin), what: &str)
 pub(crate) struct Credential(String);
 impl Credential {
     /// Read for each connection, so a replaced file applies to the next one.
-    pub(crate) fn read(path: &std::path::Path) -> io::Result<Self> {
-        let text = std::fs::read_to_string(path)
+    pub(crate) async fn read(path: &std::path::Path) -> io::Result<Self> {
+        let text = tokio::fs::read_to_string(path)
+            .await
             .map_err(|e| io::Error::new(e.kind(), format!("read the upstream credential {}: {e}", path.display())))?;
+        Self::parse(&text, path)
+    }
+    fn parse(text: &str, path: &std::path::Path) -> io::Result<Self> {
         let text = text.trim_end_matches(['\r', '\n']);
         if !text.contains(':') || text.bytes().any(|b| b.is_ascii_control()) {
             return Err(invalid(format!("the upstream credential {} is not one user:secret line", path.display())));
@@ -321,7 +325,10 @@ async fn serve_connection(stream: TcpStream, passthrough: bool, state: CaptureSt
 /// One guest connection to the upstream: a captured one to `authority`, or
 /// an explicit-proxy client's without one.
 async fn forward(stream: ByteStream, authority: Option<String>, egress: Egress, outward: &Outward) -> io::Result<()> {
-    let credential = egress.authorization.as_deref().map(Credential::read).transpose()?;
+    let credential = match &egress.authorization {
+        Some(path) => Some(Credential::read(path).await?),
+        None => None,
+    };
     let remote = upstream(outward, egress.upstream).await?;
     match authority {
         Some(authority) => bridge(stream, remote, &authority, credential.as_ref()).await,
@@ -585,7 +592,7 @@ impl System {
         command.args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
         let mut child = command.kill_on_drop(true).spawn().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
-                io::Error::new(e.kind(), format!("capture needs nft, at {} or the image's own /usr/sbin/nft", NFT[0]))
+                io::Error::new(e.kind(), format!("capture needs nft, at one of {}", NFT.join(", ")))
             } else {
                 e
             }
@@ -1067,6 +1074,34 @@ mod tests {
             dns_exchange(&mut server, &map).await.unwrap();
             assert!(client.read_u16().await.unwrap() > 0);
         });
+    }
+
+    // With a credential, an explicit-proxy request other than CONNECT is
+    // answered 405 here and nothing reaches the upstream.
+    #[tokio::test]
+    async fn with_a_credential_the_explicit_proxy_carries_only_connect() {
+        let credential = Credential::parse("client-id:s3cret", std::path::Path::new("test")).unwrap();
+        let (mut client, agent_end) = tokio::io::duplex(4096);
+        let (upstream_end, mut upstream) = tokio::io::duplex(4096);
+        client.write_all(b"GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\n\r\n").await.unwrap();
+        explicit(Box::new(agent_end), Box::new(upstream_end), Some(&credential)).await.unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{reply}");
+        let mut forwarded = Vec::new();
+        upstream.read_to_end(&mut forwarded).await.unwrap();
+        assert!(forwarded.is_empty());
+    }
+
+    // A credential file must hold one user:secret line; anything else fails
+    // the connection rather than send a malformed credential.
+    #[test]
+    fn a_credential_is_one_user_secret_line() {
+        let path = std::path::Path::new("test");
+        assert_eq!(Credential::parse("client-id:s3cret\n", path).unwrap().0, "client-id:s3cret");
+        for bad in ["", "no-colon", "a:b\nc:d", "a:b\0"] {
+            assert!(Credential::parse(bad, path).is_err(), "{bad:?}");
+        }
     }
 
     // The HTTP boundary may reject, truncate, or oversize its CONNECT reply;

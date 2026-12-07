@@ -78,6 +78,8 @@ pub(crate) struct Notice {
 const AGENT_ID_PREFIX: &str = "drydock-exposure-";
 /// The host endpoint the agent's captured connections are claimed under.
 const EGRESS_ID: &str = "drydock-egress";
+/// A trust bundle larger than this is not one a vessel needs.
+const MAX_CA_PEM: usize = 1 << 20;
 const HOSTS_MARKER: &str = " # drydock-exposure";
 const STORE_FILE: &str = "exposures.json";
 /// Guest names get addresses from this block, which nothing else in a vessel uses.
@@ -412,6 +414,9 @@ impl Exposures {
             }
             EgressUpstream::Tcp(text) => Some(host_port(text)?),
         };
+        if request.ca_pem.len() > MAX_CA_PEM || !request.ca_pem.contains("-----BEGIN CERTIFICATE-----") {
+            return Err(Error::InvalidRequest(format!("ca_pem must be PEM certificates, at most {MAX_CA_PEM} bytes")));
+        }
         let credential = request.proxy_authorization.expose();
         if !credential.contains(':') || credential.bytes().any(|b| b.is_ascii_control()) {
             return Err(Error::InvalidRequest("proxy_authorization must be user:secret on one line".into()));
@@ -445,7 +450,7 @@ impl Exposures {
             self.forget(p, id).await;
             return Err(Error::Protocol(ProtocolError::not_found("the environment no longer exists")));
         }
-        Ok(vessel.egress(&state).expect("just set"))
+        vessel.egress(&state).ok_or_else(|| Error::Transport("egress capture was not recorded".into()))
     }
 
     pub(crate) async fn egress(&self, daemon: &Daemon, p: &str, id: &str) -> Result<EgressCapture, Error> {
@@ -999,7 +1004,9 @@ async fn capture(client: &drydock_agent::Client, guest: &GuestLayout, entry: &Eg
     };
     client.register_shared_host_endpoint(EGRESS_ID.into(), upstream).map_err(refused)?;
     if let Some(secret) = secret {
-        let options = FileOptions { mode: Some(0o600), parents: true, ..FileOptions::default() };
+        // No parents: the directory is the agent's private one, which a
+        // directory made here (mode 0755) would not be.
+        let options = FileOptions { mode: Some(0o600), ..FileOptions::default() };
         client
             .write_bytes(&guest.authorization, secret.expose().to_owned(), &options)
             .await
@@ -1010,7 +1017,12 @@ async fn capture(client: &drydock_agent::Client, guest: &GuestLayout, entry: &Eg
         ca: entry.ca_pem.clone(),
         ..drydock_agent::Configuration::default()
     };
-    client.configure(configuration).await.map(drop).map_err(refused)
+    client.configure(configuration).await.map(drop).map_err(|e| match secret {
+        // The agent refuses a credential file it cannot read, as after the
+        // vessel restarted while drydock (and the credential) was away.
+        None => error(ExposureErrorCode::Refused, format!("{e}; put egress again to give the vessel its credential")),
+        Some(_) => refused(e),
+    })
 }
 
 /// Turn capture off and remove the credential file.

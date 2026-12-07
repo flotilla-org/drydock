@@ -196,11 +196,12 @@ impl Fetcher {
                 Box::new(stream)
             }
             Network::Upstream { outward, id, authorization, .. } => {
-                let credential = authorization
-                    .as_deref()
-                    .map(egress::Credential::read)
-                    .transpose()
-                    .map_err(|e| Failure { message: e.to_string(), ..Failure::io("egress", e) })?;
+                let credential = match authorization {
+                    Some(path) => Some(
+                        egress::Credential::read(path).await.map_err(|e| Failure { message: e.to_string(), ..Failure::io("egress", e) })?,
+                    ),
+                    None => None,
+                };
                 let mut remote = egress::upstream(outward, id.clone())
                     .await
                     .map_err(|e| Failure { message: format!("egress upstream {id} unavailable: {e}"), ..Failure::io("egress", e) })?;

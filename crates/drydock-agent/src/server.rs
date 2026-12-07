@@ -409,7 +409,7 @@ async fn configure(State(s): State<Arc<Shared>>, headers: HeaderMap, Json(config
                     "the credential file must be an absolute path",
                 ));
             }
-            crate::egress::Credential::read(path).map_err(|e| AgentError::io(OP, "egress.authorization", e))?;
+            crate::egress::Credential::read(path).await.map_err(|e| AgentError::io(OP, "egress.authorization", e))?;
         }
         if let Some(conflict) =
             settings.outward.values().find(|l| l.forward.tcp.is_some_and(|a| crate::egress::RESERVED_PORTS.contains(&a.port())))

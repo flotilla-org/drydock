@@ -250,7 +250,7 @@ async fn a_provider_that_does_not_declare_capture_is_refused() {
     let h = Harness::start().await;
     let request = EgressCaptureRequest {
         upstream: EgressUpstream::Unix(h.path("proxy.sock").to_string_lossy().into_owned()),
-        ca_pem: String::new(),
+        ca_pem: "-----BEGIN CERTIFICATE-----\nproxy\n-----END CERTIFICATE-----\n".into(),
         proxy_authorization: Secret::new(CREDENTIAL),
     };
     let refused = h.api.put_egress(PLAIN, &h.id, &request).await;
