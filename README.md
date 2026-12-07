@@ -290,7 +290,9 @@ GET    …/egress     the capture as it stands, NotFound when there is none
 DELETE …/egress     capture off; when it is off this succeeds
 ```
 
-The upstream is on drydock's machine, as an outward destination is. Drydock
+The upstream is on drydock's machine, as an outward destination is: any
+absolute socket path or address the caller names, with nothing else checked,
+because the caller is trusted to name destinations there. Drydock
 sets the agent's egress, which redirects the vessel's TCP and DNS (capture is
 Linux-only), and splices each of the agent's upstream connections to
 `upstream`. `ca_pem` (PEM certificates, at most 1 MiB) is written to

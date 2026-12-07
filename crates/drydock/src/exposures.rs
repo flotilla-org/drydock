@@ -1025,6 +1025,8 @@ async fn capture(client: &drydock_agent::Client, guest: &GuestLayout, entry: &Eg
             return Err(error(ExposureErrorCode::Unresolved, reason.clone().unwrap_or_else(|| "not resolved".into())));
         }
     };
+    // Left registered if what follows fails: the agent only uses it once
+    // configured, and the next pass registers it again.
     client.register_shared_host_endpoint(EGRESS_ID.into(), upstream).map_err(refused)?;
     if let Some(secret) = secret {
         // No parents: the directory is the agent's private one, which a
