@@ -705,8 +705,9 @@ The guest/provider must supply:
   exemption: launched processes with the same UID are still redirected.
   Host-facing connections use Unix/vsock. All TCP sockets dialed by inward
   forwards use `SO_MARK` while capture is enabled. The agent never dials the
-  host: drydock connects in, over Unix or vsock. A future agent-side TCP connection must apply the same
-  marking before connect to avoid capture recursion.
+  host: drydock connects in, over Unix or vsock. A future agent-side TCP
+  connection must apply the same marking before connect to avoid capture
+  recursion.
 - A writable `/opt/drydock` for the pushed trust bundle, and a resolver entry in
   `/etc/resolv.conf`. UDP/TCP port 53 goes to fake DNS regardless of the named
   resolver. DNS libraries must have a nameserver to contact in the first place.

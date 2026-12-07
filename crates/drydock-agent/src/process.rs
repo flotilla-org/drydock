@@ -338,7 +338,7 @@ impl Processes {
             }
             command.current_dir(cwd);
         }
-        crate::caller::confine(&mut command, request.user);
+        crate::caller::confine(&mut command, request.user).map_err(|e| AgentError::io("process.spawn", &request.program, e))?;
         // Its own process group, which it leads, so signals reach its children.
         command.process_group(0);
         let mut child = command.kill_on_drop(false).spawn().map_err(|e| AgentError::io("process.spawn", &request.program, e))?;
