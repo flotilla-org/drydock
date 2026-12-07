@@ -703,10 +703,15 @@ rest of the connection through unchanged; without one it passes every byte
 through as before. A configuration naming a file the agent cannot read is
 refused, and a connection made while the file cannot be read fails.
 
-On an enabled configuration, the controller-supplied `ca` is atomically written
-as `/opt/drydock/ca.pem` (`CA_PATH`), readable by guest processes. Supply the
-**complete combined PEM trust bundle**, including any public roots needed by
-the vessel. Name this path in the CA environment variables appropriate to each
+`ca` is what capture adds to the vessel's trust: the upstream's CA, for the
+destinations it terminates. It never replaces the public roots, because an
+upstream that tunnels a destination passes on that destination's own
+certificate. The public roots are the vessel's system store, or the agent's
+bundled ones where the vessel has none. The agent's own fetches trust both.
+On an enabled configuration, `ca` followed by those public roots is
+atomically written as `/opt/drydock/ca.pem` (`CA_PATH`), readable by guest
+processes, so the file serves tools that take it as their whole trust store.
+Name this path in the CA environment variables appropriate to each
 tool (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, etc.). The
 agent never depends on these variables for capture. Without proxy/CA variables,
 a process still reaches the upstream and fails TLS if it lacks the required CA.

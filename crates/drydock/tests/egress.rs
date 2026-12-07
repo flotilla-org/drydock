@@ -168,10 +168,9 @@ async fn a_captured_vessel_reaches_the_upstream_with_the_given_credential() {
     let (upstream, set) = h.capture().await;
     assert!(set.ready, "{set:?}");
     assert_eq!(h.api.egress(PROVIDER, &h.id).await.unwrap(), set);
-    assert_eq!(
-        std::fs::read_to_string(h.path("vessel/ca.pem")).unwrap(),
-        "-----BEGIN CERTIFICATE-----\nproxy\n-----END CERTIFICATE-----\n"
-    );
+    // The proxy's CA, then the vessel's public roots, which it adds to.
+    let bundle = std::fs::read_to_string(h.path("vessel/ca.pem")).unwrap();
+    assert!(bundle.starts_with("-----BEGIN CERTIFICATE-----\nproxy\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n"), "{bundle}");
     proxied_connection_reaches(&upstream).await;
     let shown = serde_json::to_string(&set).unwrap();
     assert!(!shown.contains("s3cret"), "{shown}");

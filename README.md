@@ -296,8 +296,11 @@ because the caller is trusted to name destinations there. Drydock
 sets the agent's egress, which redirects the vessel's TCP and DNS (capture is
 Linux-only; loopback, `127.0.0.0/8` and `::1`, is left alone, but DNS to a
 loopback resolver is still captured), and splices each of the agent's upstream connections to
-`upstream`. `ca_pem` (PEM certificates, at most 1 MiB) is written to
-`/opt/drydock/ca.pem` in the vessel as given. The credential is written to `/run/drydock/proxy-authorization`, in the
+`upstream`. `ca_pem` (PEM certificates, at most 1 MiB) is added to the
+vessel's public roots, not put in their place, since a proxy that tunnels a
+destination passes on its real certificate: the agent's own fetches trust
+both, and `/opt/drydock/ca.pem` in the vessel holds `ca_pem` followed by the
+public roots. The credential is written to `/run/drydock/proxy-authorization`, in the
 agent's private directory, and the agent sends it as Basic
 `Proxy-Authorization` on every upstream CONNECT: captured connections, the
 explicit proxy at `http://127.0.0.1:15002` (whose clients' own credential it

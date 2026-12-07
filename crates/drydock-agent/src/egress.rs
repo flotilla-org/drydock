@@ -608,6 +608,33 @@ pub(crate) fn rules(egress: bool, exempt: &[SocketAddr]) -> String {
     rules
 }
 
+/// The roots the vessel trusts without capture: its own system store, or the
+/// bundled public roots where it has none. Capture's CA is added to these,
+/// never put in their place: an upstream that tunnels a destination instead
+/// of terminating it passes on that destination's own certificate.
+pub(crate) fn public_roots() -> Vec<rustls::pki_types::CertificateDer<'static>> {
+    let native = rustls_native_certs::load_native_certs().certs;
+    let (usable, _) = rustls::RootCertStore::empty().add_parsable_certificates(native.iter().cloned());
+    if usable == 0 { webpki_root_certs::TLS_SERVER_ROOT_CERTS.to_vec() } else { native }
+}
+
+/// The CA file for guest processes: `ca`, then the vessel's public roots.
+pub(crate) fn trust_bundle(ca: &str) -> String {
+    use base64::Engine as _;
+    let mut bundle = ca.trim_end().to_owned();
+    for root in public_roots() {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(root.as_ref());
+        bundle.push_str("\n-----BEGIN CERTIFICATE-----\n");
+        for line in encoded.as_bytes().chunks(64) {
+            bundle.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+            bundle.push('\n');
+        }
+        bundle.push_str("-----END CERTIFICATE-----");
+    }
+    bundle.push('\n');
+    bundle
+}
+
 pub(crate) struct System {
     pub(crate) nft: std::path::PathBuf,
     pub(crate) ca: std::path::PathBuf,
@@ -960,7 +987,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(std::fs::read_to_string(CA_PATH).unwrap(), "combined-test-trust-bundle");
+        assert!(std::fs::read_to_string(CA_PATH).unwrap().starts_with("combined-test-trust-bundle\n-----BEGIN CERTIFICATE-----\n"));
         let mut query = Message::new();
         query.add_query(Query::query(Name::from_ascii("kernel.example.").unwrap(), RecordType::A));
         let udp = UdpSocket::bind("0.0.0.0:0").await.unwrap();

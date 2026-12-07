@@ -478,14 +478,14 @@ async fn apply(op: &str, s: &Shared, settings: &mut Settings, config: Configurat
         }
         let exempt = settings.exemptions("", None);
         s.egress_system.install(config.egress.is_some(), &exempt).await.map_err(|e| AgentError::io("egress.redirect", "nftables", e))?;
-        // Configuration.ca is the complete combined trust bundle supplied by
-        // the controller; the agent does not fetch host trust material. A
+        // Configuration.ca is what capture adds to the vessel's own public
+        // roots; the file holds both. A
         // bundle that cannot be replaced leaves the old one; reinstall the
         // previous nft transaction before reporting the refusal, and report a
         // failed rollback separately.
         let ca_path = &s.egress_system.ca;
         if config.egress.is_some()
-            && let Err(error) = crate::durable::replace(ca_path, config.ca.as_bytes(), 0o644)
+            && let Err(error) = crate::durable::replace(ca_path, crate::egress::trust_bundle(&config.ca).as_bytes(), 0o644)
         {
             s.egress_system
                 .install(settings.config.egress.is_some(), &exempt)

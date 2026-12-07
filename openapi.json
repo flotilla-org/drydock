@@ -3738,7 +3738,7 @@
         "properties": {
           "ca_pem": {
             "type": "string",
-            "description": "The trust bundle written to `/opt/drydock/ca.pem` in the vessel: the\nproxy's CA, with anything else the vessel's tools must trust."
+            "description": "The proxy's CA, which the vessel trusts beside its public roots, not\nin their place: the agent's fetches trust both, and\n`/opt/drydock/ca.pem` holds this followed by those roots."
           },
           "proxy_authorization": {
             "$ref": "#/components/schemas/Secret",

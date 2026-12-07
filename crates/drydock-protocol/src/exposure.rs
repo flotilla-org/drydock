@@ -124,8 +124,9 @@ pub enum EgressUpstream {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct EgressCaptureRequest {
     pub upstream: EgressUpstream,
-    /// The trust bundle written to `/opt/drydock/ca.pem` in the vessel: the
-    /// proxy's CA, with anything else the vessel's tools must trust.
+    /// The proxy's CA, which the vessel trusts beside its public roots, not
+    /// in their place: the agent's fetches trust both, and
+    /// `/opt/drydock/ca.pem` holds this followed by those roots.
     pub ca_pem: String,
     /// The client credential as `user:secret`, sent as Basic
     /// `Proxy-Authorization` on every CONNECT, replacing any a client in the
