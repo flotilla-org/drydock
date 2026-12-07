@@ -37,7 +37,8 @@ pub struct GuestLayout {
     /// The vessel directory for the Unix listeners behind guest names.
     pub sockets: PathBuf,
     /// The file holding egress capture's proxy credential, in a directory
-    /// only the agent's user can enter.
+    /// only the agent's user can enter: the agent's socket directory, which
+    /// the agent makes mode 0700 when it starts. drydock never creates it.
     pub authorization: PathBuf,
 }
 impl Default for GuestLayout {
@@ -832,7 +833,12 @@ impl Vessel {
     async fn capture(&self, shared: &Shared, state: &mut State, client: &drydock_agent::Client) -> Outcome {
         let boot = &client.hello().boot_id;
         let Some(entry) = state.record.egress.clone() else {
-            if state.record.stale_egress && release(client, &shared.guest).await.is_ok() {
+            let released = state.record.stale_egress
+                && release(client, &shared.guest)
+                    .await
+                    .inspect_err(|error| tracing::debug!(%error, "egress capture could not be turned off yet; it stays marked stale"))
+                    .is_ok();
+            if released {
                 let mut record = state.record.clone();
                 record.stale_egress = false;
                 match self.save(&record).await {
