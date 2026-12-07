@@ -744,11 +744,13 @@ The agent only replaces its `inet drydock_egress` table, in one nft transaction.
 Agent-marked sockets, the local explicit proxy, and configured loopback forward
 listeners are exempt to avoid recursion. Forward TCP bind addresses must be
 concrete loopback addresses; unspecified (`0.0.0.0`/`::`) and non-loopback binds
-are rejected before their configuration is published. All other TCP is captured, including
-loopback, RFC1918 destinations and guest-local services such as PostgreSQL.
-A local service needing direct access must be arranged as a configured loopback
-forward; there is no blanket loopback/private-network exemption. Direct access
-to capture/DNS service ports is also captured; use port 53 for fake DNS.
+are rejected before their configuration is published. Loopback (`127.0.0.0/8`,
+`::1`) is never captured: it does not leave the vessel, so a test, dev or
+language server on localhost is reached directly. DNS to port 53 is the
+exception, redirected to fake DNS whatever resolver address it names, loopback
+ones such as `127.0.0.11` included. All other TCP is captured, including RFC1918
+destinations and the vessel's own non-loopback addresses; there is no
+private-network exemption.
 Other guest TCP is captured regardless of environment. Refused configuration cleans up prepared listeners; unchanged
 egress listeners, DNS leases and active streams survive configuration pushes.
 Disabling capture removes redirects before stopping listeners. Redirects

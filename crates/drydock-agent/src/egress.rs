@@ -472,11 +472,12 @@ impl Capture {
         // address, and only one from the address the query was redirected to
         // is mapped back to the resolver the client asked. A reply from the
         // vessel's own address is dropped by a connected socket, as glibc's
-        // is. A vessel without IPv6 has no ::1 to bind, nor IPv6 queries.
+        // is. A vessel without IPv6 (disabled, or a kernel built without it)
+        // has no ::1 to bind, nor IPv6 queries.
         let mut dns_udp = vec![UdpSocket::bind((Ipv4Addr::LOCALHOST, dns_port)).await?];
         match UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, dns_port)).await {
             Ok(socket) => dns_udp.push(socket),
-            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {}
+            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable || error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {}
             Err(error) => return Err(error),
         }
         let map = Arc::new(Mutex::new(FakeDns::default()));
@@ -545,7 +546,8 @@ fn original_destination(_: &TcpStream) -> io::Result<SocketAddr> {
 }
 
 /// The capture table for this state: empty without egress, else redirects
-/// with exemptions for agent sockets, the proxy and loopback forward listeners.
+/// with exemptions for agent sockets, the proxy, loopback forward listeners
+/// and, after DNS, all loopback.
 pub(crate) fn rules(egress: bool, exempt: &[SocketAddr]) -> String {
     // add is idempotent, flush + rebuild are a single nft transaction. Agent
     // sockets carry SO_MARK; a child with the same uid receives no exemption.
@@ -564,6 +566,11 @@ pub(crate) fn rules(egress: bool, exempt: &[SocketAddr]) -> String {
         concat!(
             "add rule inet drydock_egress output udp dport 53 redirect to :{dns_port}\n",
             "add rule inet drydock_egress output tcp dport 53 redirect to :{dns_port}\n",
+            // Loopback never leaves the vessel, so a local server is reached
+            // directly; DNS, above, is still the agent's whatever resolver
+            // address (127.0.0.11, 127.0.0.53) a vessel names.
+            "add rule inet drydock_egress output ip daddr 127.0.0.0/8 return\n",
+            "add rule inet drydock_egress output ip6 daddr ::1 return\n",
             "add rule inet drydock_egress output meta l4proto tcp redirect to :{capture_port}\n",
         ),
         dns_port = DNS_PORT,
@@ -870,6 +877,38 @@ mod tests {
         agent.abort();
     }
 
+    // Through the installed redirect, a server on the vessel's loopback is
+    // reached directly, while an outside address is still captured and sent to
+    // the upstream. Run only in the namespaces made by the test tool.
+    #[tokio::test]
+    #[ignore = "requires tools/test-agent-egress.sh (root, nftables and isolated namespaces)"]
+    async fn loopback_is_reached_directly_and_outside_is_captured() {
+        use crate::{Agent, Client, EgressConfiguration, Endpoint};
+        assert!(std::env::var_os("DRYDOCK_EGRESS_NETNS").is_some(), "use tools/test-agent-egress.sh");
+        let (dialer, listener) = drydock_transport::memory();
+        let dir = tempfile::tempdir().unwrap();
+        let agent = tokio::spawn(Agent::new(listener, "test".into(), dir.path().join("agent")).run());
+        let client = Client::connect(dialer.connect().await.unwrap(), "test").await.unwrap();
+        let proxy = tokio::net::UnixListener::bind(dir.path().join("proxy")).unwrap();
+        client.register_host_endpoint("egress".into(), Endpoint::Unix(dir.path().join("proxy"))).unwrap();
+        let part = EgressConfiguration { egress: Some(Egress { upstream: "egress".into(), authorization: None }), ca: String::new() };
+        client.configure_egress(&part).await.unwrap();
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut direct = TcpStream::connect(local.local_addr().unwrap()).await.unwrap();
+        let (mut served, peer) = local.accept().await.unwrap();
+        assert_eq!(peer, direct.local_addr().unwrap(), "the listener's own connection, not the capture's");
+        direct.write_all(b"x").await.unwrap();
+        assert_eq!(served.read_u8().await.unwrap(), b'x');
+        let _outside = tokio::spawn(TcpStream::connect("192.0.2.10:80"));
+        let (mut upstream, _) = proxy.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(upstream.read_u8().await.unwrap());
+        }
+        assert_eq!(head, b"CONNECT 192.0.2.10:80 HTTP/1.1\r\nHost: 192.0.2.10:80\r\n\r\n");
+        agent.abort();
+    }
+
     // ADR 0070: a same-UID process without proxy variables is still captured.
     // Run only in the disposable network+mount namespaces made by the test tool.
     #[tokio::test]
@@ -960,8 +999,10 @@ mod tests {
         // Egress stays enforced across an upgrade. After the re-exec, until
         // the controller configures the new agent, guest TCP is still
         // redirected, to capture ports nobody serves yet: it never reaches
-        // its destination. Open egress, once configured, does.
-        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // its destination. Open egress, once configured, does. The
+        // destination is the vessel's own non-loopback address: loopback is
+        // never captured.
+        let destination = TcpListener::bind("10.0.0.2:0").await.unwrap();
         let address = destination.local_addr().unwrap();
         std::fs::write(dir.path().join("agent"), b"current image").unwrap();
         let candidate = b"next image".to_vec();
@@ -1169,8 +1210,9 @@ mod tests {
         }
     }
 
-    // The redirect is capture, not policy: all TCP is redirected, DNS uses its
-    // own listener, and only agent-marked sockets/local forwards bypass capture.
+    // The redirect is capture, not policy: all TCP leaving the vessel is
+    // redirected, DNS (to any resolver, loopback too) uses its own listener,
+    // and only agent-marked sockets, local forwards and loopback bypass capture.
     #[test]
     fn nft_rules_cover_both_families_without_uid_exemption() {
         let text = rules(true, &["127.0.0.1:9000".parse().unwrap()]);
@@ -1186,6 +1228,8 @@ mod tests {
             "ip daddr 127.0.0.1 tcp dport 9000 return",
             "udp dport 53 redirect",
             "tcp dport 53 redirect",
+            "ip daddr 127.0.0.0/8 return",
+            "ip6 daddr ::1 return",
             "meta l4proto tcp redirect",
         ]
         .iter()

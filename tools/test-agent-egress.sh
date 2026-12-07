@@ -20,5 +20,6 @@ sudo unshare --net --mount --fork bash -euc '
     ip route add default dev vessel0
     export DRYDOCK_EGRESS_NETNS=1
     timeout 60 "$1" egress::tests::kernel_redirect egress::tests::a_connected_dns_query_through_the_redirect_is_answered \
+        egress::tests::loopback_is_reached_directly_and_outside_is_captured \
         --exact --ignored --nocapture --test-threads=1
 ' bash "$executable"
