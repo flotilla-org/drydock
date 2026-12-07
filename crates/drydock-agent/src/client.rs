@@ -272,6 +272,8 @@ pub struct Client {
     expected: String,
     targets: Targets,
     driver: tokio::task::AbortHandle,
+    /// Becomes true once the connection to the agent has ended.
+    closed: tokio::sync::watch::Receiver<bool>,
     /// Follows `/events` and claims outward connections, from the first
     /// host endpoint registered on.
     follower: OnceLock<tokio::task::AbortHandle>,
@@ -384,12 +386,19 @@ impl Client {
     /// `stream` is a fresh connection to the agent's socket.
     pub async fn connect(stream: ByteStream, expected: impl Into<String>) -> io::Result<Self> {
         let (sender, driver) = link::connect::<RequestBody>(stream).await?;
+        let (ended, closed) = tokio::sync::watch::channel(false);
+        let abort = driver.abort_handle();
+        tokio::spawn(async move {
+            let _ = driver.await;
+            ended.send_replace(true);
+        });
         let mut client = Self {
             link: Control { sender, compatible: false },
             hello: Hello { fingerprint: String::new(), features: vec![], platform: None, boot_id: String::new(), probation: false },
             expected: String::new(),
             targets: Arc::default(),
-            driver: driver.abort_handle(),
+            driver: abort,
+            closed,
             follower: OnceLock::new(),
         };
         client.hello = client.link.json("GET", "/hello", empty()).await?;
@@ -409,6 +418,12 @@ impl Client {
     }
     pub fn hello(&self) -> &Hello {
         &self.hello
+    }
+    /// Resolves once the connection to the agent has ended, as it does when
+    /// the agent process exits or re-execs. A new connection's hello then
+    /// tells whether it is another agent process (a new boot ID).
+    pub async fn closed(&self) {
+        let _ = self.closed.clone().wait_for(|closed| *closed).await;
     }
     pub fn is_compatible(&self) -> bool {
         self.link.compatible
@@ -824,6 +839,20 @@ impl Client {
             }
             targets.insert(id, Arc::new(claim(endpoint)?));
         }
+        self.follow();
+        Ok(())
+    }
+    /// As [`Self::register_host_endpoint`], for an endpoint the caller chose
+    /// that is not drydock's own: it is not claimed, so other vessels may
+    /// reach it too, and a TCP endpoint need not be loopback. It is dialled
+    /// as given for each guest connection. Registering it again replaces it.
+    pub fn register_shared_host_endpoint(&self, id: String, endpoint: Endpoint) -> io::Result<()> {
+        self.require_compatible()?;
+        check_id(&id)?;
+        if matches!(&endpoint, Endpoint::Tcp(address) if address.port() == 0) {
+            return Err(invalid("host endpoint TCP port must be nonzero"));
+        }
+        self.targets.lock().unwrap().insert(id, Arc::new(unclaimed(endpoint)));
         self.follow();
         Ok(())
     }

@@ -113,6 +113,7 @@ impl Shared {
                 outward: self.outward.clone(),
                 id: egress.upstream.clone(),
                 ca: settings.config.ca.clone(),
+                authorization: egress.authorization.clone(),
             },
             None => crate::fetch::Network::Direct,
         }
@@ -198,6 +199,14 @@ impl Agent {
     /// was prepared for: a real agent reports the platform it runs on.
     pub fn with_platform(mut self, platform: Platform) -> Self {
         Arc::get_mut(&mut self.shared).expect("the platform is chosen before the agent runs").hello.platform = Some(platform);
+        self
+    }
+    /// Install capture redirects with `nft` and write the trust bundle to
+    /// `ca`, instead of the vessel's own. Only stand-in vessels use it, whose
+    /// guest is the test host.
+    pub fn with_capture_system(mut self, nft: PathBuf, ca: PathBuf) -> Self {
+        Arc::get_mut(&mut self.shared).expect("the capture system is chosen before the agent runs").egress_system =
+            crate::egress::System { nft, ca };
         self
     }
     /// Serve another listener (e.g. vsock). All listeners share state.
@@ -391,6 +400,17 @@ async fn configure(State(s): State<Arc<Shared>>, headers: HeaderMap, Json(config
     }
     if let Some(egress) = &config.egress {
         check_id(&egress.upstream).map_err(|e| AgentError::io(OP, "egress.upstream", e))?;
+        if let Some(path) = &egress.authorization {
+            if !path.is_absolute() {
+                return Err(AgentError::new(
+                    OP,
+                    "egress.authorization",
+                    ErrorKind::InvalidInput,
+                    "the credential file must be an absolute path",
+                ));
+            }
+            crate::egress::Credential::read(path).map_err(|e| AgentError::io(OP, "egress.authorization", e))?;
+        }
         if let Some(conflict) =
             settings.outward.values().find(|l| l.forward.tcp.is_some_and(|a| crate::egress::RESERVED_PORTS.contains(&a.port())))
         {
@@ -404,7 +424,7 @@ async fn configure(State(s): State<Arc<Shared>>, headers: HeaderMap, Json(config
     }
     let mut prepared_capture = match (&settings.capture, &config.egress) {
         (None, Some(egress)) => Some(
-            crate::egress::Capture::prepare(s.outward.clone(), egress.upstream.clone())
+            crate::egress::Capture::prepare(s.outward.clone(), egress.clone())
                 .await
                 .map_err(|e| AgentError::io("egress.prepare", "listeners", e))?,
         ),
@@ -444,7 +464,7 @@ async fn configure(State(s): State<Arc<Shared>>, headers: HeaderMap, Json(config
         if let Some(capture) = prepared_capture.take() {
             settings.capture = Some(capture);
         }
-        settings.capture.as_ref().unwrap().set_upstream(egress.upstream.clone());
+        settings.capture.as_ref().unwrap().set_upstream(egress.clone());
     } else if let Some(capture) = settings.capture.take() {
         capture.stop().await;
     }
@@ -1118,7 +1138,7 @@ printf '\n--transaction--\n' >> "$0.log"
             let previous = Configuration { environment: [("OLD".into(), "kept".into())].into(), ..Configuration::default() };
             configure(State(agent.shared.clone()), HeaderMap::new(), Json(previous.clone())).await.unwrap();
             let rejected = Configuration {
-                egress: Some(crate::Egress { upstream: "proxy".into() }),
+                egress: Some(crate::Egress { upstream: "proxy".into(), authorization: None }),
                 ca: "new bundle".into(),
                 ..Configuration::default()
             };

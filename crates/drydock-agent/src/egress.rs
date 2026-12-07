@@ -19,6 +19,9 @@ use tokio::{
 };
 
 pub const CA_PATH: &str = "/opt/drydock/ca.pem";
+/// Where the controller puts the upstream's client credential: in the agent's
+/// own socket directory, which only the agent's user can enter.
+pub const AUTHORIZATION_PATH: &str = "/run/drydock/proxy-authorization";
 pub const PROXY_PORT: u16 = 15002;
 const CAPTURE_PORT: u16 = 15001;
 const DNS_PORT: u16 = 1053;
@@ -30,7 +33,8 @@ const CAPACITY: u32 = 1 << 17;
 pub(crate) const RESERVED_PORTS: [u16; 3] = [DNS_PORT, CAPTURE_PORT, PROXY_PORT];
 const MAX_CONNECTIONS: usize = 128;
 const MAX_DNS_QUERY: usize = 4096;
-const NFT: &str = "/opt/drydock/bin/nft";
+/// The tools layer's nft first, then the image's own.
+const NFT: [&str; 4] = ["/opt/drydock/bin/nft", "/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"];
 
 /// One vessel-scoped host forward. No destination policy lives in this table.
 /// Explicit clients use http://127.0.0.1:15002 as HTTPS_PROXY.
@@ -38,6 +42,13 @@ const NFT: &str = "/opt/drydock/bin/nft";
 #[serde(deny_unknown_fields)]
 pub struct Egress {
     pub upstream: String,
+    /// A file holding the upstream's client credential as `user:secret`. The
+    /// agent reads it for every upstream CONNECT and sends it as Basic
+    /// `Proxy-Authorization`, replacing an explicit-proxy client's own; a
+    /// file it cannot read fails the connection. Keep it readable by the
+    /// agent's user alone, such as at [`AUTHORIZATION_PATH`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<std::path::PathBuf>,
 }
 
 /// Bounded fake IPv4 pool. A live lease is stable; expired slots are reusable.
@@ -164,23 +175,19 @@ impl std::error::Error for Refused {}
 // A CONNECT upstream must send its final 2xx response directly; interim 1xx
 // replies are deliberately rejected rather than treated as tunnel acceptance.
 // A refusal is ConnectionRefused carrying [`Refused`].
-pub(crate) async fn connect(remote: &mut ByteStream, authority: &str) -> io::Result<()> {
+pub(crate) async fn connect(remote: &mut ByteStream, authority: &str, credential: Option<&Credential>) -> io::Result<()> {
     if authority.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
         return Err(invalid("invalid CONNECT authority"));
     }
-    remote.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes()).await?;
-    let head = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            if head.len() == 16384 {
-                return Err(invalid("oversized CONNECT response"));
-            }
-            head.push(remote.read_u8().await?);
-        }
-        Ok::<_, io::Error>(head)
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "CONNECT response timed out"))??;
+    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(credential) = credential {
+        request.push_str(&credential.header());
+    }
+    request.push_str("\r\n");
+    remote.write_all(request.as_bytes()).await?;
+    let head = tokio::time::timeout(Duration::from_secs(30), read_head(remote, "CONNECT response"))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "CONNECT response timed out"))??;
     let mut lines = head.split(|b| *b == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
     let line = lines.next().unwrap_or_default();
     let mut fields = line.split(|b| *b == b' ');
@@ -198,10 +205,83 @@ pub(crate) async fn connect(remote: &mut ByteStream, authority: &str) -> io::Res
     Ok(())
 }
 
-async fn bridge(mut stream: ByteStream, mut remote: ByteStream, authority: Option<&str>) -> io::Result<()> {
-    if let Some(authority) = authority {
-        connect(&mut remote, authority).await?;
+/// A message head, byte by byte so nothing after it is consumed.
+async fn read_head(stream: &mut (impl tokio::io::AsyncRead + Unpin), what: &str) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() == 16384 {
+            return Err(invalid(format!("oversized {what}")));
+        }
+        head.push(stream.read_u8().await?);
     }
+    Ok(head)
+}
+
+/// The upstream's client credential, as `user:secret`.
+pub(crate) struct Credential(String);
+impl Credential {
+    /// Read for each connection, so a replaced file applies to the next one.
+    pub(crate) fn read(path: &std::path::Path) -> io::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| io::Error::new(e.kind(), format!("read the upstream credential {}: {e}", path.display())))?;
+        let text = text.trim_end_matches(['\r', '\n']);
+        if !text.contains(':') || text.bytes().any(|b| b.is_ascii_control()) {
+            return Err(invalid(format!("the upstream credential {} is not one user:secret line", path.display())));
+        }
+        Ok(Self(text.to_owned()))
+    }
+    fn header(&self) -> String {
+        use base64::Engine as _;
+        format!("Proxy-Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(&self.0))
+    }
+}
+
+/// An explicit-proxy client's CONNECT head with its own Proxy-Authorization
+/// replaced by `credential`. Only CONNECT is accepted, so every request the
+/// upstream sees carries the credential.
+fn authorized(head: &[u8], credential: &Credential) -> Result<Vec<u8>, &'static str> {
+    let mut lines = head.strip_suffix(b"\r\n\r\n").unwrap_or(head).split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let request = lines.next().unwrap_or_default();
+    if !request.starts_with(b"CONNECT ") {
+        return Err("405 Method Not Allowed");
+    }
+    let mut out = Vec::with_capacity(head.len() + 64);
+    out.extend_from_slice(request);
+    out.extend_from_slice(b"\r\n");
+    for line in lines {
+        let name = line.split(|b| *b == b':').next().unwrap_or_default();
+        if name.trim_ascii().eq_ignore_ascii_case(b"proxy-authorization") {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(credential.header().as_bytes());
+    out.extend_from_slice(b"\r\n");
+    Ok(out)
+}
+
+/// Relay an explicit-proxy client to the upstream, its CONNECT head
+/// rewritten when there is a credential; the upstream answers it directly.
+async fn explicit(mut stream: ByteStream, mut remote: ByteStream, credential: Option<&Credential>) -> io::Result<()> {
+    if let Some(credential) = credential {
+        let head = read_head(&mut stream, "proxy request").await?;
+        match authorized(&head, credential) {
+            Ok(head) => remote.write_all(&head).await?,
+            Err(status) => {
+                let body = "drydock's egress proxy carries CONNECT only\n";
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nAllow: CONNECT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                return stream.write_all(reply.as_bytes()).await;
+            }
+        }
+    }
+    tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
+    Ok(())
+}
+
+async fn bridge(mut stream: ByteStream, mut remote: ByteStream, authority: &str, credential: Option<&Credential>) -> io::Result<()> {
+    connect(&mut remote, authority, credential).await?;
     tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
     Ok(())
 }
@@ -209,7 +289,7 @@ async fn bridge(mut stream: ByteStream, mut remote: ByteStream, authority: Optio
 #[derive(Clone)]
 struct CaptureState {
     outward: Arc<Outward>,
-    id: Arc<Mutex<String>>,
+    upstream: Arc<Mutex<Egress>>,
     map: Arc<Mutex<FakeDns>>,
     slots: Arc<tokio::sync::Semaphore>,
     rejected: Arc<std::sync::atomic::AtomicU64>,
@@ -234,9 +314,19 @@ impl CaptureState {
 async fn serve_connection(stream: TcpStream, passthrough: bool, state: CaptureState) -> io::Result<()> {
     let authority =
         if passthrough { None } else { Some(state.map.lock().unwrap().authority(original_destination(&stream)?, Instant::now())?) };
-    let id = state.id.lock().unwrap().clone();
-    let remote = upstream(&state.outward, id).await?;
-    bridge(Box::new(stream), remote, authority.as_deref()).await
+    let egress = state.upstream.lock().unwrap().clone();
+    forward(Box::new(stream), authority, egress, &state.outward).await
+}
+
+/// One guest connection to the upstream: a captured one to `authority`, or
+/// an explicit-proxy client's without one.
+async fn forward(stream: ByteStream, authority: Option<String>, egress: Egress, outward: &Outward) -> io::Result<()> {
+    let credential = egress.authorization.as_deref().map(Credential::read).transpose()?;
+    let remote = upstream(outward, egress.upstream).await?;
+    match authority {
+        Some(authority) => bridge(stream, remote, &authority, credential.as_ref()).await,
+        None => explicit(stream, remote, credential.as_ref()).await,
+    }
 }
 
 async fn serve_capture(listener: TcpListener, passthrough: bool, state: CaptureState) {
@@ -340,7 +430,7 @@ async fn serve_dns_udp(socket: UdpSocket, map: Arc<Mutex<FakeDns>>) {
 
 pub(crate) struct Capture {
     tasks: JoinSet<()>,
-    id: Arc<Mutex<String>>,
+    upstream: Arc<Mutex<Egress>>,
     #[cfg(all(test, target_os = "linux"))]
     dns_address: SocketAddr,
     #[cfg(all(test, target_os = "linux"))]
@@ -353,12 +443,12 @@ pub(crate) struct Capture {
 impl Capture {
     /// Bind all listeners before changing global guest state. Dropping a refused
     /// preparation releases every listener and connection task.
-    pub(crate) async fn prepare(outward: Arc<Outward>, id: String) -> io::Result<Self> {
-        Self::prepare_at(outward, id, CAPTURE_PORT, PROXY_PORT, DNS_PORT).await
+    pub(crate) async fn prepare(outward: Arc<Outward>, egress: Egress) -> io::Result<Self> {
+        Self::prepare_at(outward, egress, CAPTURE_PORT, PROXY_PORT, DNS_PORT).await
     }
-    async fn prepare_at(outward: Arc<Outward>, id: String, capture_port: u16, proxy_port: u16, dns_port: u16) -> io::Result<Self> {
+    async fn prepare_at(outward: Arc<Outward>, egress: Egress, capture_port: u16, proxy_port: u16, dns_port: u16) -> io::Result<Self> {
         if !cfg!(target_os = "linux") {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "egress capture is not built for this platform yet"));
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "egress capture is Linux-only"));
         }
         let tcp = dual_listener(capture_port)?;
         #[cfg(all(test, target_os = "linux"))]
@@ -374,10 +464,10 @@ impl Capture {
         udp.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, dns_port)).into())?;
         let dns_udp = UdpSocket::from_std(udp.into())?;
         let map = Arc::new(Mutex::new(FakeDns::default()));
-        let id = Arc::new(Mutex::new(id));
+        let upstream = Arc::new(Mutex::new(egress));
         let state = CaptureState {
             outward,
-            id: id.clone(),
+            upstream: upstream.clone(),
             map: map.clone(),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS)),
             rejected: Arc::default(),
@@ -389,7 +479,7 @@ impl Capture {
         tasks.spawn(serve_dns_udp(dns_udp, map));
         Ok(Self {
             tasks,
-            id,
+            upstream,
             #[cfg(all(test, target_os = "linux"))]
             dns_address: (Ipv4Addr::LOCALHOST, dns_port).into(),
             #[cfg(all(test, target_os = "linux"))]
@@ -403,8 +493,8 @@ impl Capture {
     pub(crate) async fn stop(mut self) {
         self.tasks.shutdown().await;
     }
-    pub(crate) fn set_upstream(&self, id: String) {
-        *self.id.lock().unwrap() = id;
+    pub(crate) fn set_upstream(&self, egress: Egress) {
+        *self.upstream.lock().unwrap() = egress;
     }
 }
 impl Drop for Capture {
@@ -433,7 +523,7 @@ fn original_destination(stream: &TcpStream) -> io::Result<SocketAddr> {
 }
 #[cfg(not(target_os = "linux"))]
 fn original_destination(_: &TcpStream) -> io::Result<SocketAddr> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "egress capture is not built for this platform yet"))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "egress capture is Linux-only"))
 }
 
 /// The capture table for this state: empty without egress, else redirects
@@ -470,7 +560,8 @@ pub(crate) struct System {
 }
 impl Default for System {
     fn default() -> Self {
-        Self { nft: NFT.into(), ca: CA_PATH.into() }
+        let nft = NFT.iter().map(std::path::Path::new).find(|path| path.exists()).unwrap_or(std::path::Path::new(NFT[0]));
+        Self { nft: nft.into(), ca: CA_PATH.into() }
     }
 }
 impl System {
@@ -492,7 +583,13 @@ impl System {
         use std::process::Stdio;
         let mut command = tokio::process::Command::new(&self.nft);
         command.args(["-f", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-        let mut child = command.kill_on_drop(true).spawn()?;
+        let mut child = command.kill_on_drop(true).spawn().map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                io::Error::new(e.kind(), format!("capture needs nft, at {} or the image's own /usr/sbin/nft", NFT[0]))
+            } else {
+                e
+            }
+        })?;
         child.stdin.take().unwrap().write_all(rules.as_bytes()).await?;
         let result = child.wait_with_output().await?;
         if result.status.success() {
@@ -608,7 +705,9 @@ mod tests {
 
     // Socket-boundary proxy stand-in: enforce CONNECT before permitting tunnel
     // bytes. Exercise the real vessel-scoped forward and its opening handshake.
-    // Explicit HTTPS_PROXY bytes must pass through byte-for-byte, without nesting.
+    // Tunnel bytes pass through byte-for-byte, without nesting. With a
+    // credential file, every CONNECT carries it, replacing an explicit-proxy
+    // client's own; without one, the explicit client's head passes unchanged.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn redirected_and_explicit_proxy_use_vessel_forward() {
@@ -622,7 +721,10 @@ mod tests {
         let client = Client::connect(dialer.connect().await.unwrap(), "test").await.unwrap();
         let proxy = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         client.register_host_endpoint("egress".into(), Endpoint::Tcp(proxy.local_addr().unwrap())).unwrap();
-        let capture = Capture::prepare_at(outward.clone(), "egress".into(), 0, 0, 0).await.unwrap();
+        let credential = dir.path().join("proxy-authorization");
+        std::fs::write(&credential, "client-id:s3cret\n").unwrap();
+        let capture =
+            Capture::prepare_at(outward.clone(), Egress { upstream: "egress".into(), authorization: None }, 0, 0, 0).await.unwrap();
         let mut query = Message::new();
         query.set_id(123).add_query(Query::query(Name::from_ascii("original.example.").unwrap(), RecordType::A));
         let query_bytes = query.to_vec().unwrap();
@@ -647,64 +749,71 @@ mod tests {
         let now = Instant::now();
         assert_eq!(dns.allocate("original.example", now).unwrap(), *fake);
         let authority = dns.authority((*fake, 8443).into(), now).unwrap();
-        for explicit in [false, true] {
-            let proxy_task = tokio::spawn({
-                let proxy = proxy.clone();
-                // The stand-in receives only a normal HTTP CONNECT on its TCP socket.
-                async move {
-                    let (mut stream, _) = proxy.accept().await.unwrap();
+        const OWN: &[u8] =
+            b"CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\nproxy-authorization: Basic b3du\r\n\r\n";
+        const GIVEN: &str = "Proxy-Authorization: Basic Y2xpZW50LWlkOnMzY3JldA==\r\n";
+        for authorization in [None, Some(credential.clone())] {
+            capture.set_upstream(Egress { upstream: "egress".into(), authorization: authorization.clone() });
+            for explicit in [false, true] {
+                let expected = match (explicit, authorization.is_some()) {
+                    (true, false) => OWN.to_vec(),
+                    (_, credentialed) => {
+                        let given = if credentialed { GIVEN } else { "" };
+                        format!("CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\n{given}\r\n").into_bytes()
+                    }
+                };
+                let proxy_task = tokio::spawn({
+                    let proxy = proxy.clone();
+                    // The stand-in receives only a normal HTTP CONNECT on its TCP socket.
+                    async move {
+                        let (mut stream, _) = proxy.accept().await.unwrap();
+                        let mut head = Vec::new();
+                        while !head.ends_with(b"\r\n\r\n") {
+                            head.push(stream.read_u8().await.unwrap());
+                        }
+                        assert_eq!(String::from_utf8_lossy(&head), String::from_utf8_lossy(&expected));
+                        // Coalesced response/tunnel bytes must survive head parsing.
+                        stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nwelcome").await.unwrap();
+                        let mut bytes = Vec::new();
+                        stream.read_to_end(&mut bytes).await.unwrap();
+                        assert_eq!(bytes, b"payload\0\xff");
+                        stream.write_all(&bytes).await.unwrap();
+                        stream.shutdown().await.unwrap();
+                    }
+                });
+                let (mut tool, bridge_task): (ByteStream, Option<tokio::task::JoinHandle<()>>) = if explicit {
+                    (Box::new(TcpStream::connect(capture.proxy_address).await.unwrap()), None)
+                } else {
+                    let (tool, agent_stream) = tokio::io::duplex(4096);
+                    let (authority, egress, outward) = (authority.clone(), capture.upstream.lock().unwrap().clone(), outward.clone());
+                    (
+                        Box::new(tool),
+                        Some(tokio::spawn(async move {
+                            forward(Box::new(agent_stream), Some(authority), egress, &outward).await.unwrap();
+                        })),
+                    )
+                };
+                if explicit {
+                    tool.write_all(OWN).await.unwrap();
                     let mut head = Vec::new();
                     while !head.ends_with(b"\r\n\r\n") {
-                        head.push(stream.read_u8().await.unwrap());
+                        head.push(tool.read_u8().await.unwrap());
                     }
-                    let expected = if explicit {
-                        b"CONNECT original.example:8443 HTTP/1.1\r\nProxy-Authorization: unchanged\r\n\r\n".as_slice()
-                    } else {
-                        b"CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\n\r\n".as_slice()
-                    };
-                    assert_eq!(head, expected);
-                    // Coalesced response/tunnel bytes must survive head parsing.
-                    stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nwelcome").await.unwrap();
-                    let mut bytes = Vec::new();
-                    stream.read_to_end(&mut bytes).await.unwrap();
-                    assert_eq!(bytes, b"payload\0\xff");
-                    stream.write_all(&bytes).await.unwrap();
-                    stream.shutdown().await.unwrap();
+                    assert_eq!(head, b"HTTP/1.1 200 Connection established\r\n\r\n");
                 }
-            });
-            let (mut tool, bridge_task): (ByteStream, Option<tokio::task::JoinHandle<()>>) = if explicit {
-                (Box::new(TcpStream::connect(capture.proxy_address).await.unwrap()), None)
-            } else {
-                let (tool, agent_stream) = tokio::io::duplex(4096);
-                let remote = upstream(&outward, "egress".into()).await.unwrap();
-                let authority = authority.clone();
-                (
-                    Box::new(tool),
-                    Some(tokio::spawn(async move {
-                        bridge(Box::new(agent_stream), remote, Some(&authority)).await.unwrap();
-                    })),
-                )
-            };
-            if explicit {
-                tool.write_all(b"CONNECT original.example:8443 HTTP/1.1\r\nProxy-Authorization: unchanged\r\n\r\n").await.unwrap();
-                let mut head = Vec::new();
-                while !head.ends_with(b"\r\n\r\n") {
-                    head.push(tool.read_u8().await.unwrap());
+                let mut welcome = [0; 7];
+                tool.read_exact(&mut welcome).await.unwrap();
+                assert_eq!(&welcome, b"welcome");
+                tool.write_all(b"payload\0\xff").await.unwrap();
+                tool.shutdown().await.unwrap();
+                let mut bytes = Vec::new();
+                tool.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes, b"payload\0\xff");
+                if let Some(task) = bridge_task {
+                    task.await.unwrap();
                 }
-                assert_eq!(head, b"HTTP/1.1 200 Connection established\r\n\r\n");
+                proxy_task.await.unwrap();
             }
-            let mut welcome = [0; 7];
-            tool.read_exact(&mut welcome).await.unwrap();
-            assert_eq!(&welcome, b"welcome");
-            tool.write_all(b"payload\0\xff").await.unwrap();
-            tool.shutdown().await.unwrap();
-            let mut bytes = Vec::new();
-            tool.read_to_end(&mut bytes).await.unwrap();
-            assert_eq!(bytes, b"payload\0\xff");
-            if let Some(task) = bridge_task {
-                task.await.unwrap();
-            }
-            proxy_task.await.unwrap();
         }
         capture.stop().await;
         agent.abort();
@@ -726,7 +835,7 @@ mod tests {
         client.register_host_endpoint("egress".into(), Endpoint::Unix(dir.path().join("proxy"))).unwrap();
         client
             .configure(Configuration {
-                egress: Some(Egress { upstream: "egress".into() }),
+                egress: Some(Egress { upstream: "egress".into(), authorization: None }),
                 ca: "combined-test-trust-bundle".into(),
                 ..Configuration::default()
             })
@@ -898,7 +1007,7 @@ mod tests {
     async fn capture_connection_budget_is_shared_and_released() {
         let events = Arc::new(crate::events::Events::new("test".into()));
         let outward = Arc::new(Outward::new(events, crate::streams::CLAIM_DEADLINE));
-        let capture = Capture::prepare_at(outward, "proxy".into(), 0, 0, 0).await.unwrap();
+        let capture = Capture::prepare_at(outward, Egress { upstream: "proxy".into(), authorization: None }, 0, 0, 0).await.unwrap();
         let mut held = Vec::new();
         for _ in 0..MAX_CONNECTIONS {
             held.push(TcpStream::connect(capture.dns_address).await.unwrap());
@@ -976,7 +1085,7 @@ mod tests {
                 proxy.write_all(&response).await.unwrap();
                 proxy.shutdown().await.unwrap();
             });
-            assert!(connect(&mut (Box::new(stream) as ByteStream), "example.org:443").await.is_err());
+            assert!(connect(&mut (Box::new(stream) as ByteStream), "example.org:443", None).await.is_err());
             task.await.unwrap();
         }
     }

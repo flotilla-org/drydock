@@ -2,7 +2,7 @@
 //! vessel. Each is named, lives with the vessel until removed, and is carried
 //! by whatever mechanism the provider allows. No type here names SSH, a token,
 //! a key or how the bytes travel.
-use crate::{HostAddress, Port};
+use crate::{HostAddress, Port, Secret};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use utoipa::ToSchema;
@@ -101,6 +101,51 @@ pub struct Outward {
     pub resolved: Option<SocketAddr>,
     pub ready: bool,
     /// Why the exposure is not working, when `ready` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ExposureError>,
+}
+
+/// Where a vessel's captured egress goes, on drydock's machine: a CONNECT
+/// proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressUpstream {
+    /// An absolute Unix socket path on drydock's machine.
+    Unix(String),
+    /// `host:port`, where host is a DNS name or IP literal (IPv6 in brackets).
+    /// A name is resolved once, when capture is set.
+    Tcp(String),
+}
+
+/// `PUT …/egress`: capture the vessel's egress and send it to `upstream`.
+/// Its TCP goes there as `CONNECT host:port`, DNS answers with addresses that
+/// stand for names, and its explicit proxy (`http://127.0.0.1:15002`) leads
+/// there too. Linux vessels only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct EgressCaptureRequest {
+    pub upstream: EgressUpstream,
+    /// The trust bundle written to `/opt/drydock/ca.pem` in the vessel: the
+    /// proxy's CA, with anything else the vessel's tools must trust.
+    pub ca_pem: String,
+    /// The client credential as `user:secret`, sent as Basic
+    /// `Proxy-Authorization` on every CONNECT, replacing any a client in the
+    /// vessel sends. drydock keeps it in memory and in a file in the vessel
+    /// only the agent can read; it is never echoed or logged.
+    pub proxy_authorization: Secret,
+}
+
+/// A vessel's egress capture as it stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EgressCapture {
+    pub upstream: EgressUpstream,
+    /// For a TCP upstream: the address it resolved to when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub resolved: Option<SocketAddr>,
+    /// Whether the vessel's agent is capturing to `upstream` now. Until it
+    /// is, the vessel's connections fail rather than leave uncaptured.
+    pub ready: bool,
+    /// Why capture is not working, when `ready` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ExposureError>,
 }

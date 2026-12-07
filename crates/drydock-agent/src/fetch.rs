@@ -35,6 +35,8 @@ pub(crate) enum Network {
         outward: Arc<crate::streams::Outward>,
         id: String,
         ca: String,
+        /// The file holding the upstream's client credential.
+        authorization: Option<std::path::PathBuf>,
     },
 }
 
@@ -193,11 +195,16 @@ impl Fetcher {
                     .map_err(|e| Failure::new("connect", e.kind().into(), format!("{authority}: {e}")))?;
                 Box::new(stream)
             }
-            Network::Upstream { outward, id, .. } => {
+            Network::Upstream { outward, id, authorization, .. } => {
+                let credential = authorization
+                    .as_deref()
+                    .map(egress::Credential::read)
+                    .transpose()
+                    .map_err(|e| Failure { message: e.to_string(), ..Failure::io("egress", e) })?;
                 let mut remote = egress::upstream(outward, id.clone())
                     .await
                     .map_err(|e| Failure { message: format!("egress upstream {id} unavailable: {e}"), ..Failure::io("egress", e) })?;
-                match egress::connect(&mut remote, &authority).await {
+                match egress::connect(&mut remote, &authority, credential.as_ref()).await {
                     Ok(()) => remote,
                     Err(error) if error.get_ref().is_some_and(|inner| inner.is::<egress::Refused>()) => {
                         let refused = error.get_ref().map(ToString::to_string).unwrap_or_default();
@@ -646,7 +653,7 @@ mod tests {
         // it to the proxy, as `Client` does.
         let outward = crate::streams::tests::claimed(Endpoint::Unix(proxy));
         let ca = String::from_utf8(include_bytes!("../tests/fixtures/egress-ca.pem").to_vec()).unwrap();
-        Network::Upstream { outward, id: "egress".into(), ca }
+        Network::Upstream { outward, id: "egress".into(), ca, authorization: None }
     }
 
     // With egress configured, a fetch goes out through the egress upstream

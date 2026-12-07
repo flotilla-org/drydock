@@ -5,7 +5,7 @@ mod client;
 mod durable;
 mod egress;
 mod error;
-pub use egress::{CA_PATH, Egress, PROXY_PORT};
+pub use egress::{AUTHORIZATION_PATH, CA_PATH, Egress, PROXY_PORT};
 pub mod events;
 mod fetch;
 mod files;

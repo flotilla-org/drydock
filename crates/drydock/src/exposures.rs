@@ -8,8 +8,13 @@
 //! runs again, when the connection drops and when drydock restarts, from one
 //! file per environment beside its key. Clients see only names, endpoints,
 //! `ready` and a typed error; never SSH, keys, tokens or how bytes travel.
+//!
+//! The same supervisor carries a vessel's egress capture: the agent captures
+//! the vessel's connections and the supervisor splices each to the caller's
+//! proxy. The proxy's client credential lives only in this process's memory
+//! and in a file in the vessel only the agent can read.
 use crate::{api::ProviderApi, client::Error, daemon::Daemon};
-use drydock_agent::{Endpoint, Exec, InwardForward, OutwardForward};
+use drydock_agent::{Endpoint, Exec, FileOptions, InwardForward, OutwardForward};
 use drydock_protocol::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,10 +36,17 @@ pub struct GuestLayout {
     pub hosts: PathBuf,
     /// The vessel directory for the Unix listeners behind guest names.
     pub sockets: PathBuf,
+    /// The file holding egress capture's proxy credential, in a directory
+    /// only the agent's user can enter.
+    pub authorization: PathBuf,
 }
 impl Default for GuestLayout {
     fn default() -> Self {
-        Self { hosts: "/etc/hosts".into(), sockets: "/run/drydock/exposures".into() }
+        Self {
+            hosts: "/etc/hosts".into(),
+            sockets: "/run/drydock/exposures".into(),
+            authorization: drydock_agent::AUTHORIZATION_PATH.into(),
+        }
     }
 }
 
@@ -64,6 +76,8 @@ pub(crate) struct Notice {
 }
 
 const AGENT_ID_PREFIX: &str = "drydock-exposure-";
+/// The host endpoint the agent's captured connections are claimed under.
+const EGRESS_ID: &str = "drydock-egress";
 const HOSTS_MARKER: &str = " # drydock-exposure";
 const STORE_FILE: &str = "exposures.json";
 /// Guest names get addresses from this block, which nothing else in a vessel uses.
@@ -88,6 +102,22 @@ struct Record {
     /// connection clears it, even when no exposure is left.
     #[serde(default)]
     stale_hosts: bool,
+    /// Egress capture, without its credential.
+    #[serde(default)]
+    egress: Option<EgressEntry>,
+    /// Capture was turned off while the agent could not be told: the next
+    /// connection turns it off.
+    #[serde(default)]
+    stale_egress: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EgressEntry {
+    upstream: EgressUpstream,
+    ca_pem: String,
+    #[serde(default)]
+    resolved: Option<SocketAddr>,
+    #[serde(default)]
+    unresolved: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct OutwardEntry {
@@ -368,6 +398,84 @@ impl Exposures {
         Ok(())
     }
 
+    pub(crate) async fn put_egress(
+        &self,
+        daemon: &Daemon,
+        p: &str,
+        id: &str,
+        request: &EgressCaptureRequest,
+    ) -> Result<EgressCapture, Error> {
+        let destination = match &request.upstream {
+            EgressUpstream::Unix(path) => {
+                check_absolute("upstream", path)?;
+                None
+            }
+            EgressUpstream::Tcp(text) => Some(host_port(text)?),
+        };
+        let credential = request.proxy_authorization.expose();
+        if !credential.contains(':') || credential.bytes().any(|b| b.is_ascii_control()) {
+            return Err(Error::InvalidRequest("proxy_authorization must be user:secret on one line".into()));
+        }
+        let refused = |reason: String| Error::Protocol(ProtocolError::Refused { reason });
+        if !daemon.provider(p).await?.capabilities.egress.routes.contains(&EgressRoute::TransparentProxy) {
+            return Err(refused(format!("provider {p} does not declare the transparent_proxy egress route, which capture needs")));
+        }
+        if let Some(platform) = daemon.inspect(p, id).await?.platform.filter(|platform| platform.os != "linux") {
+            return Err(refused(format!("egress capture is Linux-only; this vessel is {platform}")));
+        }
+        let vessel = self.vessel(daemon, p, id).await?;
+        // Resolved once, now; setting it again resolves it again.
+        let (resolved, unresolved) = match destination {
+            None => (None, None),
+            Some((host, port)) => match tokio::net::lookup_host((host.as_str(), port)).await.map(|mut found| found.next()) {
+                Ok(Some(address)) => (Some(address), None),
+                Ok(None) => (None, Some(format!("{host} resolves to no address"))),
+                Err(error) => (None, Some(format!("resolve {host}: {error}"))),
+            },
+        };
+        let mut state = vessel.state.lock().await;
+        let mut record = state.record.clone();
+        record.egress = Some(EgressEntry { upstream: request.upstream.clone(), ca_pem: request.ca_pem.clone(), resolved, unresolved });
+        record.stale_egress = false;
+        vessel.save(&record).await?;
+        state.record = record;
+        state.egress = EgressState { secret: Some(request.proxy_authorization.clone()), status: None, boot: None };
+        if vessel.reconcile(&self.shared, &mut state).await == Outcome::Gone {
+            drop(state);
+            self.forget(p, id).await;
+            return Err(Error::Protocol(ProtocolError::not_found("the environment no longer exists")));
+        }
+        Ok(vessel.egress(&state).expect("just set"))
+    }
+
+    pub(crate) async fn egress(&self, daemon: &Daemon, p: &str, id: &str) -> Result<EgressCapture, Error> {
+        let vessel = self.existing(daemon, p, id).await?;
+        match vessel {
+            Some(vessel) => vessel.egress(&*vessel.state.lock().await),
+            None => None,
+        }
+        .ok_or_else(|| Error::Protocol(ProtocolError::not_found("the vessel's egress is not captured")))
+    }
+
+    pub(crate) async fn remove_egress(&self, daemon: &Daemon, p: &str, id: &str) -> Result<(), Error> {
+        let Some(vessel) = self.existing(daemon, p, id).await? else { return Ok(()) };
+        let mut state = vessel.state.lock().await;
+        if state.record.egress.is_none() {
+            return Ok(());
+        }
+        let mut record = state.record.clone();
+        record.egress = None;
+        record.stale_egress = true;
+        vessel.save(&record).await?;
+        state.record = record;
+        state.egress = EgressState::default();
+        if let Some(client) = state.connected.clone() {
+            // A vessel that misses this is turned off when it is next re-established.
+            let _ = vessel.capture(&self.shared, &mut state, &client).await;
+        }
+        Ok(())
+    }
+
     /// Check the vessel now, as after a resume or suspend.
     pub(crate) fn poke(&self, provider: &str, id: &str) {
         if let Some(vessel) = self.find(provider, id) {
@@ -420,6 +528,16 @@ struct State {
     status: BTreeMap<Key, Status>,
     listeners: BTreeMap<String, Listener>,
     connected: Option<Arc<drydock_agent::Client>>,
+    egress: EgressState,
+}
+/// What only memory holds of egress capture.
+#[derive(Default)]
+struct EgressState {
+    /// The proxy credential, from the last `PUT` this process served.
+    secret: Option<Secret>,
+    status: Option<Status>,
+    /// The agent process capture was last applied to: another one has none.
+    boot: Option<String>,
 }
 /// A local inward listener; dropping it stops it and removes its socket,
 /// unless another listener (a later drydock's) has bound the path since.
@@ -462,7 +580,13 @@ impl Vessel {
             file: directory.join(STORE_FILE),
             label,
             local,
-            state: tokio::sync::Mutex::new(State { record, status, listeners: BTreeMap::new(), connected: None }),
+            state: tokio::sync::Mutex::new(State {
+                record,
+                status,
+                listeners: BTreeMap::new(),
+                connected: None,
+                egress: EgressState::default(),
+            }),
             agent: watch::channel(None).0,
             poke: Notify::new(),
             task: Mutex::new(None),
@@ -604,6 +728,9 @@ impl Vessel {
         for key in Self::keys(state) {
             self.report(shared, state, &key, Err(status.clone()));
         }
+        if state.record.egress.is_some() {
+            state.egress.status = Some(Err(status));
+        }
     }
 
     fn disconnect(&self, state: &mut State) {
@@ -622,7 +749,7 @@ impl Vessel {
     /// Bring every exposure to the vessel's state.
     async fn reconcile(&self, shared: &Shared, state: &mut State) -> Outcome {
         let keys = Self::keys(state);
-        if keys.is_empty() && !state.record.stale_hosts {
+        if keys.is_empty() && !state.record.stale_hosts && state.record.egress.is_none() && !state.record.stale_egress {
             self.disconnect(state);
             return Outcome::Ready;
         }
@@ -658,7 +785,8 @@ impl Vessel {
                 // Retry only what is not ready; what works is left alone.
                 let pending: Vec<Key> = keys.into_iter().filter(|key| !matches!(state.status.get(key), Some(Ok(())))).collect();
                 let hosts = pending.iter().any(|key| key.0 == Direction::Outward && named(state, &key.1)) || state.record.stale_hosts;
-                return self.apply_all(shared, state, &client, pending, hosts).await;
+                let exposures = self.apply_all(shared, state, &client, pending, hosts).await;
+                return exposures.and(self.capture(shared, state, &client).await);
             }
             self.disconnect(state);
         }
@@ -673,7 +801,39 @@ impl Vessel {
         self.agent.send_replace(Some(client.clone()));
         prune(&client, state).await;
         // A fresh connection always brings the hosts file to the record.
-        self.apply_all(shared, state, &client, keys, true).await
+        let exposures = self.apply_all(shared, state, &client, keys, true).await;
+        exposures.and(self.capture(shared, state, &client).await)
+    }
+
+    /// Bring the agent's egress capture to the record: applied again to an
+    /// agent process it was not applied to, turned off when it is stale.
+    async fn capture(&self, shared: &Shared, state: &mut State, client: &drydock_agent::Client) -> Outcome {
+        let boot = &client.hello().boot_id;
+        let Some(entry) = state.record.egress.clone() else {
+            if state.record.stale_egress && release(client, &shared.guest).await.is_ok() {
+                let mut record = state.record.clone();
+                record.stale_egress = false;
+                match self.save(&record).await {
+                    Ok(()) => state.record = record,
+                    Err(error) => tracing::warn!(%error, "egress capture is off but its stale mark could not be cleared"),
+                }
+            }
+            return if state.record.stale_egress { Outcome::Pending } else { Outcome::Ready };
+        };
+        if matches!(state.egress.status, Some(Ok(()))) && state.egress.boot.as_ref() == Some(boot) {
+            return Outcome::Ready;
+        }
+        let status = capture(client, &shared.guest, &entry, state.egress.secret.as_ref()).await;
+        let ready = status.is_ok();
+        state.egress.boot = ready.then(|| boot.clone());
+        state.egress.status = Some(status);
+        if ready { Outcome::Ready } else { Outcome::Pending }
+    }
+
+    fn egress(&self, state: &State) -> Option<EgressCapture> {
+        let entry = state.record.egress.as_ref()?;
+        let status = state.egress.status.clone().unwrap_or_else(|| Err(error(ExposureErrorCode::VesselUnreachable, "not yet established")));
+        Some(EgressCapture { upstream: entry.upstream.clone(), resolved: entry.resolved, ready: status.is_ok(), error: status.err() })
     }
 
     /// Set `keys` up on the connected agent, first bringing the hosts file to
@@ -716,7 +876,7 @@ impl Vessel {
 }
 
 /// What a reconcile found.
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum Outcome {
     /// Every exposure is ready.
     Ready,
@@ -724,6 +884,15 @@ enum Outcome {
     Pending,
     /// The environment no longer exists.
     Gone,
+}
+impl Outcome {
+    fn and(self, other: Outcome) -> Outcome {
+        match (self, other) {
+            (Outcome::Gone, _) | (_, Outcome::Gone) => Outcome::Gone,
+            (Outcome::Ready, Outcome::Ready) => Outcome::Ready,
+            _ => Outcome::Pending,
+        }
+    }
 }
 
 /// Re-establish the vessel's exposures whenever they need it, until it is forgotten.
@@ -743,9 +912,20 @@ async fn supervise(vessel: Weak<Vessel>, shared: Arc<Shared>) {
             return;
         }
         let wait = if outcome == Outcome::Ready { shared.timing.heartbeat } else { shared.timing.retry };
+        // The agent's connection ending is how a new agent process is noticed
+        // (its hello brings a new boot ID), so its exposures and capture are
+        // put again at once.
+        let connected = current.state.lock().await.connected.clone();
+        let closed = async {
+            match &connected {
+                Some(client) => client.closed().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = current.poke.notified() => {}
             _ = tokio::time::sleep(wait) => {}
+            _ = closed => {}
         }
     }
 }
@@ -802,6 +982,44 @@ async fn apply(client: &drydock_agent::Client, state: &State, guest: &GuestLayou
             };
             client.put_shared_outward_forward(forward, destination).await.map_err(refused)
         }
+    }
+}
+
+/// Capture the vessel's egress to the entry's upstream on a connected agent.
+/// Without the credential in memory (drydock restarted since it was put), the
+/// agent uses the file it was written to before.
+async fn capture(client: &drydock_agent::Client, guest: &GuestLayout, entry: &EgressEntry, secret: Option<&Secret>) -> Status {
+    let refused = |e: io::Error| error(ExposureErrorCode::Refused, e.to_string());
+    let upstream = match (&entry.upstream, entry.resolved, &entry.unresolved) {
+        (EgressUpstream::Unix(path), ..) => Endpoint::Unix(path.into()),
+        (EgressUpstream::Tcp(_), Some(address), _) => Endpoint::Tcp(address),
+        (EgressUpstream::Tcp(_), None, reason) => {
+            return Err(error(ExposureErrorCode::Unresolved, reason.clone().unwrap_or_else(|| "not resolved".into())));
+        }
+    };
+    client.register_shared_host_endpoint(EGRESS_ID.into(), upstream).map_err(refused)?;
+    if let Some(secret) = secret {
+        let options = FileOptions { mode: Some(0o600), parents: true, ..FileOptions::default() };
+        client
+            .write_bytes(&guest.authorization, secret.expose().to_owned(), &options)
+            .await
+            .map_err(|e| error(ExposureErrorCode::Refused, format!("write the proxy credential: {e}")))?;
+    }
+    let configuration = drydock_agent::Configuration {
+        egress: Some(drydock_agent::Egress { upstream: EGRESS_ID.into(), authorization: Some(guest.authorization.clone()) }),
+        ca: entry.ca_pem.clone(),
+        ..drydock_agent::Configuration::default()
+    };
+    client.configure(configuration).await.map(drop).map_err(refused)
+}
+
+/// Turn capture off and remove the credential file.
+async fn release(client: &drydock_agent::Client, guest: &GuestLayout) -> io::Result<()> {
+    client.configure(drydock_agent::Configuration::default()).await?;
+    client.release_host_endpoint(EGRESS_ID);
+    match client.remove(&guest.authorization, false).await {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 

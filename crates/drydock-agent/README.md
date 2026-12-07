@@ -660,7 +660,8 @@ ordinary files are preserved.
 The agent binds dual-stack TCP capture on port 15001, fake DNS over UDP/TCP on
 1053, and an explicit HTTP proxy listener on `127.0.0.1:15002`. These ports are
 reserved while capture is enabled. Set `HTTPS_PROXY=http://127.0.0.1:15002` in
-`Configuration.environment`; explicit proxy bytes pass through unchanged.
+`Configuration.environment`; explicit proxy bytes pass through unchanged, but
+for the credential below.
 Other TCP connections recover the conntrack original destination and become
 ordinary `CONNECT hostname:port` requests on the registered upstream forward.
 The agent waits for a successful CONNECT response before relaying application
@@ -682,6 +683,19 @@ A/AAAA queries never yield real DNS answers: A gets a fake IPv4 address, AAAA an
 other types get NODATA. DNS-over-TCP is also captured. Existing TCP sessions
 survive lease expiry.
 
+`Egress.authorization` names a file holding the upstream's client credential
+as one `user:secret` line; drydockd puts it at `/run/drydock/proxy-authorization`
+(`AUTHORIZATION_PATH`), in the agent's private socket directory, mode 0600. The
+agent reads it for every upstream CONNECT (so a replaced file applies to the
+next connection) and adds `Proxy-Authorization: Basic <base64(user:secret)>`:
+on captured connections, on its own fetches, and on the explicit proxy, where
+it replaces any `Proxy-Authorization` the client sent. With a credential the
+explicit proxy reads the client's request head, refuses anything but CONNECT
+with 405 so that no request reaches the upstream without it, and passes the
+rest of the connection through unchanged; without one it passes every byte
+through as before. A configuration naming a file the agent cannot read is
+refused, and a connection made while the file cannot be read fails.
+
 On an enabled configuration, the controller-supplied `ca` is atomically written
 as `/opt/drydock/ca.pem` (`CA_PATH`), readable by guest processes. Supply the
 **complete combined PEM trust bundle**, including any public roots needed by
@@ -695,9 +709,13 @@ The guest/provider must supply:
 
 - Linux with nftables inet NAT/redirect, conntrack original-destination support
   for IPv4 and IPv6, IPv6 sockets, and loopback up.
-- An nft executable with its runtime libraries at `/opt/drydock/bin/nft`. Any
-  drydock-supplied binary/libraries belong under `/opt/drydock` in the tools
-  layer; tools-image packaging is #53. The agent does not install packages.
+- An nft executable with its runtime libraries at `/opt/drydock/bin/nft`, or
+  the image's own at `/usr/sbin/nft`, `/sbin/nft` or `/usr/bin/nft` (the first
+  found, in that order, when the agent starts). Any drydock-supplied
+  binary/libraries belong under `/opt/drydock` in the tools layer;
+  tools-image packaging is #53. The agent does not install packages.
+- Linux: elsewhere a configuration with egress is refused, saying capture is
+  Linux-only.
 - `CAP_NET_ADMIN` for the agent to install its vessel-local nft table and mark
   its own outbound TCP sockets. This is not a UID exemption: launched processes
   with the same UID are still redirected. Host-facing connections use
@@ -749,7 +767,8 @@ delimiters and DNS label escapes cannot become CONNECT authorities.
 
 `cargo test -p drydock-agent` covers DNS allocation/expiry and wire replies,
 real UDP/TCP DNS listeners, CONNECT forwarding through claimed outward connections,
-explicit proxy transparency, refused/truncated CONNECT responses and half-closes.
+explicit proxy transparency, the credential on every CONNECT (replacing an
+explicit client's own), refused/truncated CONNECT responses and half-closes.
 `tools/test-agent-egress.sh` additionally exercises nftables and SO_ORIGINAL_DST,
 a launched process without proxy variables, the same-UID capture invariant, CA
 installation, the agent socket exemption, and redirects that stay enforced
@@ -788,7 +807,10 @@ Cleat attach is an ordinary inward forward to a Unix socket.
   endpoint it cannot reach closes the connection at once. The vessel sends
   only IDs; it never names a host target.
 * `register_host_endpoint` reserves an endpoint without a vessel listener, as
-  for the egress upstream. `remove_*_forward` removes a route at runtime,
+  for the egress upstream; `register_shared_host_endpoint` registers one the
+  caller chose without claiming it (drydockd's egress upstream, a proxy other
+  vessels share). `Client::closed` resolves when the connection ends, as it
+  does when the agent process exits or re-execs. `remove_*_forward` removes a route at runtime,
   closing its live streams in both directions and its vessel listeners;
   unknown IDs return NotFound. Unrelated forwards continue.
 * Host Unix endpoints are claimed by stable path and device/inode, including symlink/hardlink
