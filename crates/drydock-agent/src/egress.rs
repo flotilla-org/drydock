@@ -231,7 +231,7 @@ impl Credential {
     }
     fn parse(text: &str, path: &std::path::Path) -> io::Result<Self> {
         let text = text.trim_end_matches(['\r', '\n']);
-        if !text.contains(':') || text.bytes().any(|b| b.is_ascii_control()) {
+        if !drydock_protocol::is_proxy_credential(text) {
             return Err(invalid(format!("the upstream credential {} is not one user:secret line", path.display())));
         }
         Ok(Self(text.to_owned()))
@@ -759,7 +759,7 @@ mod tests {
         assert_eq!(dns.allocate("original.example", now).unwrap(), *fake);
         let authority = dns.authority((*fake, 8443).into(), now).unwrap();
         const OWN: &[u8] =
-            b"CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\nproxy-authorization: Basic b3du\r\n\r\n";
+            b"CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\nPROXY-authorization: Basic b3du\r\n\r\n";
         const GIVEN: &str = "Proxy-Authorization: Basic Y2xpZW50LWlkOnMzY3JldA==\r\n";
         for authorization in [None, Some(credential.clone())] {
             capture.set_upstream(Egress { upstream: "egress".into(), authorization: authorization.clone() });

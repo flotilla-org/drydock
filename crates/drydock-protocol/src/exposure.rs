@@ -134,6 +134,11 @@ pub struct EgressCaptureRequest {
     pub proxy_authorization: Secret,
 }
 
+/// Whether `text` is a credential capture can send: `user:secret`, on one line.
+pub fn is_proxy_credential(text: &str) -> bool {
+    text.contains(':') && !text.bytes().any(|b| b.is_ascii_control())
+}
+
 /// A vessel's egress capture as it stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EgressCapture {
@@ -143,7 +148,10 @@ pub struct EgressCapture {
     #[schema(value_type = Option<String>)]
     pub resolved: Option<SocketAddr>,
     /// Whether the vessel's agent is capturing to `upstream` now. Until it
-    /// is, the vessel's connections fail rather than leave uncaptured.
+    /// is, the vessel's connections fail rather than leave uncaptured. The
+    /// agent reads the credential file when configured and again for every
+    /// connection, so a file lost since (`/run` cleared) fails connections
+    /// while this stays true.
     pub ready: bool,
     /// Why capture is not working, when `ready` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]

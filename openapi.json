@@ -3713,7 +3713,7 @@
           },
           "ready": {
             "type": "boolean",
-            "description": "Whether the vessel's agent is capturing to `upstream` now. Until it\nis, the vessel's connections fail rather than leave uncaptured."
+            "description": "Whether the vessel's agent is capturing to `upstream` now. Until it\nis, the vessel's connections fail rather than leave uncaptured. The\nagent reads the credential file when configured and again for every\nconnection, so a file lost since (`/run` cleared) fails connections\nwhile this stays true."
           },
           "resolved": {
             "type": [

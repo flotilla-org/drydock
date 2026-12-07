@@ -428,6 +428,8 @@ async fn configure_environment(
     Ok(no_content(tag))
 }
 /// Replace capture and its trust bundle alone; the environment is kept.
+/// Without If-Match: drydockd is its only writer. A second writer would need
+/// one, as the environment has.
 async fn configure_egress(State(s): State<Arc<Shared>>, Json(part): Json<EgressConfiguration>) -> Refusal<Response> {
     const OP: &str = "configuration.egress.replace";
     let mut settings = s.settings.lock().await;

@@ -417,8 +417,7 @@ impl Exposures {
         if request.ca_pem.len() > MAX_CA_PEM || !request.ca_pem.contains("-----BEGIN CERTIFICATE-----") {
             return Err(Error::InvalidRequest(format!("ca_pem must be PEM certificates, at most {MAX_CA_PEM} bytes")));
         }
-        let credential = request.proxy_authorization.expose();
-        if !credential.contains(':') || credential.bytes().any(|b| b.is_ascii_control()) {
+        if !drydock_protocol::is_proxy_credential(request.proxy_authorization.expose()) {
             return Err(Error::InvalidRequest("proxy_authorization must be user:secret on one line".into()));
         }
         let refused = |reason: String| Error::Protocol(ProtocolError::Refused { reason });
