@@ -699,8 +699,10 @@ The guest/provider must supply:
   drydock-supplied binary/libraries belong under `/opt/drydock` in the tools
   layer; tools-image packaging is #53. The agent does not install packages.
 - `CAP_NET_ADMIN` for the agent to install its vessel-local nft table and mark
-  its own outbound TCP sockets. This is not a UID exemption: launched processes
-  with the same UID are still redirected. Host-facing connections use
+  its own outbound TCP sockets. Only the agent holds it: every process and
+  service it starts has it removed from all its capability sets, bounding set
+  included, so not even a root process can regain it. This is not a UID
+  exemption: launched processes with the same UID are still redirected. Host-facing connections use
   Unix/vsock. All TCP sockets dialed by inward forwards use `SO_MARK` while
   capture is enabled. The agent never dials the host: drydock connects in,
   over Unix or vsock. A future agent-side TCP connection must apply the same
