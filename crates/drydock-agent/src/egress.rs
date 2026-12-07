@@ -477,7 +477,7 @@ impl Capture {
         let mut dns_udp = vec![UdpSocket::bind((Ipv4Addr::LOCALHOST, dns_port)).await?];
         match UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, dns_port)).await {
             Ok(socket) => dns_udp.push(socket),
-            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable || error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {}
+            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable || without_ipv6(&error) => {}
             Err(error) => return Err(error),
         }
         let map = Arc::new(Mutex::new(FakeDns::default()));
@@ -522,8 +522,21 @@ impl Drop for Capture {
     }
 }
 
+/// A kernel built without IPv6 refuses IPv6 sockets outright.
+fn without_ipv6(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EAFNOSUPPORT)
+}
+
 fn dual_listener(port: u16) -> io::Result<TcpListener> {
-    let socket = tokio::net::TcpSocket::new_v6()?;
+    let socket = match tokio::net::TcpSocket::new_v6() {
+        Err(error) if without_ipv6(&error) => {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.set_reuseaddr(true)?;
+            socket.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+            return socket.listen(128);
+        }
+        socket => socket?,
+    };
     socket.set_reuseaddr(true)?;
     // Linux's default is dual-stack; explicitly set it for hosts overriding
     // bindv6only, so IPv4 redirected SYNs also reach this listener.
