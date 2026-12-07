@@ -660,7 +660,12 @@ ordinary files are preserved.
 ## Egress and guest requirements
 
 The agent binds dual-stack TCP capture on port 15001, fake DNS over UDP/TCP on
-1053, and an explicit HTTP proxy listener on `127.0.0.1:15002`. These ports are
+1053, and an explicit HTTP proxy listener on `127.0.0.1:15002`. UDP DNS is
+bound to `127.0.0.1` and `::1`, where the redirect delivers queries, so each
+reply leaves from the address its query was redirected to and conntrack maps
+it back to the resolver the client asked; a connected socket, as glibc uses,
+drops a reply from any other address. TCP needs no such care: an accepted
+connection always answers from its own local address. These ports are
 reserved while capture is enabled. Set `HTTPS_PROXY=http://127.0.0.1:15002` in
 `Configuration.environment`; explicit proxy bytes pass through unchanged, but
 for the credential below.

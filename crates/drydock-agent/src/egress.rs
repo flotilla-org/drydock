@@ -467,11 +467,18 @@ impl Capture {
         let dns_port = dns_tcp.local_addr()?.port();
         #[cfg(all(test, target_os = "linux"))]
         let proxy_address = explicit.local_addr()?;
-        let udp = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
-        udp.set_only_v6(false)?;
-        udp.set_nonblocking(true)?;
-        udp.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, dns_port)).into())?;
-        let dns_udp = UdpSocket::from_std(udp.into())?;
+        // Bound where the output hook's redirect delivers (each family's
+        // loopback), not to the wildcard: a UDP reply leaves from the bound
+        // address, and only one from the address the query was redirected to
+        // is mapped back to the resolver the client asked. A reply from the
+        // vessel's own address is dropped by a connected socket, as glibc's
+        // is. A vessel without IPv6 has no ::1 to bind, nor IPv6 queries.
+        let mut dns_udp = vec![UdpSocket::bind((Ipv4Addr::LOCALHOST, dns_port)).await?];
+        match UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, dns_port)).await {
+            Ok(socket) => dns_udp.push(socket),
+            Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => {}
+            Err(error) => return Err(error),
+        }
         let map = Arc::new(Mutex::new(FakeDns::default()));
         let upstream = Arc::new(Mutex::new(egress));
         let state = CaptureState {
@@ -485,7 +492,9 @@ impl Capture {
         tasks.spawn(serve_capture(tcp, false, state.clone()));
         tasks.spawn(serve_capture(explicit, true, state.clone()));
         tasks.spawn(serve_dns_tcp(dns_tcp, state.clone()));
-        tasks.spawn(serve_dns_udp(dns_udp, map));
+        for socket in dns_udp {
+            tasks.spawn(serve_dns_udp(socket, map.clone()));
+        }
         Ok(Self {
             tasks,
             upstream,
@@ -828,6 +837,39 @@ mod tests {
         agent.abort();
     }
 
+    // A resolver queried from a connected UDP socket, as glibc queries it,
+    // answers through the redirect: the reply comes back from the address the
+    // query was sent to. The client's address is not loopback, as in a
+    // container. Run only in the namespaces made by the test tool.
+    #[tokio::test]
+    #[ignore = "requires tools/test-agent-egress.sh (root, nftables and isolated namespaces)"]
+    async fn a_connected_dns_query_through_the_redirect_is_answered() {
+        use crate::{Agent, Client, EgressConfiguration, Endpoint};
+        assert!(std::env::var_os("DRYDOCK_EGRESS_NETNS").is_some(), "use tools/test-agent-egress.sh");
+        let (dialer, listener) = drydock_transport::memory();
+        let dir = tempfile::tempdir().unwrap();
+        let agent = tokio::spawn(Agent::new(listener, "test".into(), dir.path().join("agent")).run());
+        let client = Client::connect(dialer.connect().await.unwrap(), "test").await.unwrap();
+        let _proxy = tokio::net::UnixListener::bind(dir.path().join("proxy")).unwrap();
+        client.register_host_endpoint("egress".into(), Endpoint::Unix(dir.path().join("proxy"))).unwrap();
+        let part = EgressConfiguration { egress: Some(Egress { upstream: "egress".into(), authorization: None }), ca: String::new() };
+        client.configure_egress(&part).await.unwrap();
+        let udp = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        udp.connect("192.0.2.53:53").await.unwrap();
+        assert!(!udp.local_addr().unwrap().ip().is_loopback(), "the test tool gives the client a non-loopback address");
+        let mut query = Message::new();
+        query.add_query(Query::query(Name::from_ascii("connected.example.").unwrap(), RecordType::A));
+        udp.send(&query.to_vec().unwrap()).await.unwrap();
+        let mut bytes = [0; 4096];
+        let n = udp.recv(&mut bytes).await.unwrap();
+        let reply = Message::from_vec(&bytes[..n]).unwrap();
+        let RData::A(A(address)) = reply.answers()[0].data() else {
+            panic!("expected A");
+        };
+        assert_eq!(address.octets()[..2], [198, 18]);
+        agent.abort();
+    }
+
     // ADR 0070: a same-UID process without proxy variables is still captured.
     // Run only in the disposable network+mount namespaces made by the test tool.
     #[tokio::test]
@@ -853,7 +895,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(CA_PATH).unwrap(), "combined-test-trust-bundle");
         let mut query = Message::new();
         query.add_query(Query::query(Name::from_ascii("kernel.example.").unwrap(), RecordType::A));
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp = UdpSocket::bind("0.0.0.0:0").await.unwrap();
         // Even a resolver named by the image, rather than localhost, is captured.
         udp.send_to(&query.to_vec().unwrap(), "192.0.2.53:53").await.unwrap();
         let mut bytes = [0; 4096];
