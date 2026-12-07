@@ -254,10 +254,20 @@ fn authorized(head: &[u8], credential: &Credential) -> Result<Vec<u8>, &'static 
     let mut out = Vec::with_capacity(head.len() + 64);
     out.extend_from_slice(request);
     out.extend_from_slice(b"\r\n");
+    let mut dropping = false;
     for line in lines {
-        let name = line.split(|b| *b == b':').next().unwrap_or_default();
-        if name.trim_ascii().eq_ignore_ascii_case(b"proxy-authorization") {
-            continue;
+        // A line led by whitespace continues the header before it (obs-fold),
+        // so it goes wherever that header went.
+        if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            if dropping {
+                continue;
+            }
+        } else {
+            let name = line.split(|b| *b == b':').next().unwrap_or_default();
+            dropping = name.trim_ascii().eq_ignore_ascii_case(b"proxy-authorization");
+            if dropping {
+                continue;
+            }
         }
         out.extend_from_slice(line);
         out.extend_from_slice(b"\r\n");
@@ -788,7 +798,7 @@ mod tests {
         assert_eq!(dns.allocate("original.example", now).unwrap(), *fake);
         let authority = dns.authority((*fake, 8443).into(), now).unwrap();
         const OWN: &[u8] =
-            b"CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\nPROXY-authorization: Basic b3du\r\n\r\n";
+            b"CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\nPROXY-authorization: Basic\r\n b3du\r\n\r\n";
         const GIVEN: &str = "Proxy-Authorization: Basic Y2xpZW50LWlkOnMzY3JldA==\r\n";
         for authorization in [None, Some(credential.clone())] {
             capture.set_upstream(Egress { upstream: "egress".into(), authorization: authorization.clone() });
