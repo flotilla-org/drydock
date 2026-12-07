@@ -294,7 +294,8 @@ The upstream is on drydock's machine, as an outward destination is: any
 absolute socket path or address the caller names, with nothing else checked,
 because the caller is trusted to name destinations there. Drydock
 sets the agent's egress, which redirects the vessel's TCP and DNS (capture is
-Linux-only), and splices each of the agent's upstream connections to
+Linux-only; loopback, `127.0.0.0/8` and `::1`, is left alone, but DNS to a
+loopback resolver is still captured), and splices each of the agent's upstream connections to
 `upstream`. `ca_pem` (PEM certificates, at most 1 MiB) is written to
 `/opt/drydock/ca.pem` in the vessel as given. The credential is written to `/run/drydock/proxy-authorization`, in the
 agent's private directory, and the agent sends it as Basic
@@ -318,7 +319,14 @@ naming the reason, as is a vessel whose platform is not Linux.
 Drydock writes only the agent's capture and trust bundle
 (`PUT /configuration/egress`). The vessel's environment belongs to whoever
 launched it, who writes it alone with `PUT /configuration/environment`
-(`Client::configure_environment`), so neither write undoes the other.
+(`Client::configure_environment`), so neither write undoes the other. The
+environment write honours `If-Match`; the egress write does not, since
+drydockd is its only writer.
+
+Capture routes the vessel's traffic; it is not enforcement. Root in the
+vessel holds `NET_ADMIN` (on `docker_engine`, every container gets it, since
+a container is made before anyone asks it to capture) and can remove the
+capture table. Enforcement is the provider's and the upstream's.
 
 ### Carried instances
 

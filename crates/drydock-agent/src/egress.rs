@@ -244,12 +244,19 @@ impl Credential {
 
 /// An explicit-proxy client's CONNECT head with its own Proxy-Authorization
 /// replaced by `credential`. Only CONNECT is accepted, so every request the
-/// upstream sees carries the credential.
-fn authorized(head: &[u8], credential: &Credential) -> Result<Vec<u8>, &'static str> {
-    let mut lines = head.strip_suffix(b"\r\n\r\n").unwrap_or(head).split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+/// upstream sees carries the credential. A refusal is its status and body.
+fn authorized(head: &[u8], credential: &Credential) -> Result<Vec<u8>, (&'static str, &'static str)> {
+    let lines: Vec<&[u8]> =
+        head.strip_suffix(b"\r\n\r\n").unwrap_or(head).split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
+    // An upstream that ends a line at a lone CR would find a header hidden
+    // after one, the client's own credential among them.
+    if lines.iter().any(|line| line.contains(&b'\r') || line.contains(&0)) {
+        return Err(("400 Bad Request", "a request head may not hold a bare CR or NUL\n"));
+    }
+    let mut lines = lines.into_iter();
     let request = lines.next().unwrap_or_default();
     if !request.starts_with(b"CONNECT ") {
-        return Err("405 Method Not Allowed");
+        return Err(("405 Method Not Allowed", "drydock's egress proxy carries CONNECT only\n"));
     }
     let mut out = Vec::with_capacity(head.len() + 64);
     out.extend_from_slice(request);
@@ -284,8 +291,7 @@ async fn explicit(mut stream: ByteStream, mut remote: ByteStream, credential: Op
         let head = read_head(&mut stream, "proxy request").await?;
         match authorized(&head, credential) {
             Ok(head) => remote.write_all(&head).await?,
-            Err(status) => {
-                let body = "drydock's egress proxy carries CONNECT only\n";
+            Err((status, body)) => {
                 let reply =
                     format!("HTTP/1.1 {status}\r\nAllow: CONNECT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                 return stream.write_all(reply.as_bytes()).await;
@@ -1196,6 +1202,23 @@ mod tests {
         let mut reply = String::new();
         client.read_to_string(&mut reply).await.unwrap();
         assert!(reply.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "{reply}");
+        let mut forwarded = Vec::new();
+        upstream.read_to_end(&mut forwarded).await.unwrap();
+        assert!(forwarded.is_empty());
+    }
+
+    // A header hidden behind a bare CR, which some upstreams end a line at,
+    // is refused rather than carried: it could be the client's own credential.
+    #[tokio::test]
+    async fn with_a_credential_a_bare_cr_in_the_head_is_refused() {
+        let credential = Credential::parse("client-id:s3cret", std::path::Path::new("test")).unwrap();
+        let (mut client, agent_end) = tokio::io::duplex(4096);
+        let (upstream_end, mut upstream) = tokio::io::duplex(4096);
+        client.write_all(b"CONNECT example.org:443 HTTP/1.1\r\nX: a\rProxy-Authorization: Basic b3du\r\n\r\n").await.unwrap();
+        explicit(Box::new(agent_end), Box::new(upstream_end), Some(&credential)).await.unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{reply}");
         let mut forwarded = Vec::new();
         upstream.read_to_end(&mut forwarded).await.unwrap();
         assert!(forwarded.is_empty());
