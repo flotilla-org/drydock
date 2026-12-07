@@ -255,6 +255,7 @@ fn authorized(head: &[u8], credential: &Credential) -> Result<Vec<u8>, (&'static
     }
     let mut lines = lines.into_iter();
     let request = lines.next().unwrap_or_default();
+    // Methods are case-sensitive (RFC 9110), so only this exact form passes.
     if !request.starts_with(b"CONNECT ") {
         return Err(("405 Method Not Allowed", "drydock's egress proxy carries CONNECT only\n"));
     }
@@ -831,14 +832,20 @@ mod tests {
         assert_eq!(dns.allocate("original.example", now).unwrap(), *fake);
         let authority = dns.authority((*fake, 8443).into(), now).unwrap();
         const OWN: &[u8] =
-            b"CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\nPROXY-authorization: Basic\r\n b3du\r\n\r\n";
+            b"CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\nPROXY-authorization: Basic\r\n b3du\r\nX-Kept: a\r\n b\r\n\r\n";
         const GIVEN: &str = "Proxy-Authorization: Basic Y2xpZW50LWlkOnMzY3JldA==\r\n";
         for authorization in [None, Some(credential.clone())] {
             capture.set_upstream(Egress { upstream: "egress".into(), authorization: authorization.clone() });
             for explicit in [false, true] {
                 let expected = match (explicit, authorization.is_some()) {
                     (true, false) => OWN.to_vec(),
-                    (_, credentialed) => {
+                    // The client's folded credential is dropped whole; its
+                    // other folded header is kept whole.
+                    (true, true) => {
+                        format!("CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\nX-Kept: a\r\n b\r\n{GIVEN}\r\n")
+                            .into_bytes()
+                    }
+                    (false, credentialed) => {
                         let given = if credentialed { GIVEN } else { "" };
                         format!("CONNECT original.example:8443 HTTP/1.1\r\nHost: original.example:8443\r\n{given}\r\n").into_bytes()
                     }
