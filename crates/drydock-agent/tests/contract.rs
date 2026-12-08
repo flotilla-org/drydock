@@ -202,6 +202,74 @@ async fn an_outward_forward_admits_the_user_it_names() {
     task.abort();
 }
 
+// A re-PUT changes a live socket's user in place, and one without a user makes
+// the socket and its directory the agent's alone again. A user the agent cannot
+// give the socket to is refused, leaving the forward and its files as they were.
+#[tokio::test]
+async fn an_outward_forwards_user_changes_in_place_or_is_refused() {
+    use std::os::unix::fs::MetadataExt;
+    let h = harness(false, "test-build").await;
+    let (uid, gid) = (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw());
+    let state = |f: &OutwardForward| {
+        let (socket, directory) =
+            (std::fs::symlink_metadata(&f.unix).unwrap(), std::fs::symlink_metadata(f.unix.parent().unwrap()).unwrap());
+        (socket.uid(), socket.gid(), directory.gid(), directory.mode() & 0o7777)
+    };
+    let target = h.dir.path().join("target");
+    let task = tokio::spawn(echo(UnixListener::bind(&target).unwrap()));
+    let plain = OutwardForward { id: "crew".into(), unix: h.dir.path().join("run").join("crew.sock"), tcp: None, user: None };
+    h.client.put_outward_forward(plain.clone(), Endpoint::Unix(target.clone())).await.unwrap();
+    let mut stream: ByteStream = Box::new(UnixStream::connect(&plain.unix).await.unwrap());
+    let named = OutwardForward { user: Some(drydock_protocol::User { uid, gid }), ..plain.clone() };
+    h.client.put_outward_forward(named.clone(), Endpoint::Unix(target.clone())).await.unwrap();
+    assert_eq!(state(&named), (uid, gid, gid, 0o710));
+    let mut refused = vec![drydock_protocol::User { uid: u32::MAX, gid }, drydock_protocol::User { uid, gid: u32::MAX }];
+    if !rustix::process::geteuid().is_root() {
+        // A group the unprivileged agent is not in cannot be given the socket.
+        let groups = rustix::process::getgroups().unwrap();
+        let foreign = (1..).find(|g| *g != gid && !groups.iter().any(|m| m.as_raw() == *g)).unwrap();
+        refused.push(drydock_protocol::User { uid, gid: foreign });
+    }
+    for user in refused {
+        let error =
+            h.client.put_outward_forward(OutwardForward { user: Some(user), ..plain.clone() }, Endpoint::Unix(target.clone())).await;
+        assert_eq!(agent_error(&error.unwrap_err()).operation, "socket.user", "{user:?}");
+        assert_eq!(h.client.outward_forward("crew").await.unwrap(), named);
+        assert_eq!(state(&named), (uid, gid, gid, 0o710), "{user:?}");
+    }
+    h.client.put_outward_forward(plain.clone(), Endpoint::Unix(target)).await.unwrap();
+    assert_eq!(state(&plain).3, 0o700);
+    exchange(&mut stream, b"the live stream survives each change").await;
+    task.abort();
+}
+
+// Forwards sharing a directory name the same user, since the directory admits
+// only one: another is refused, whether it names a user or none.
+#[tokio::test]
+async fn forwards_in_one_directory_name_the_same_user() {
+    let h = harness(false, "test-build").await;
+    let user = drydock_protocol::User { uid: rustix::process::geteuid().as_raw(), gid: rustix::process::getegid().as_raw() };
+    // Each forward claims a host endpoint of its own.
+    let target = |name: &str| {
+        let path = h.dir.path().join(name);
+        (UnixListener::bind(&path).unwrap(), Endpoint::Unix(path))
+    };
+    let (_first, first_target) = target("first-target");
+    let run = h.dir.path().join("run");
+    let first = OutwardForward { id: "first".into(), unix: run.join("first.sock"), tcp: None, user: Some(user) };
+    h.client.put_outward_forward(first, first_target).await.unwrap();
+    let other = drydock_protocol::User { uid: user.uid, gid: user.gid.wrapping_add(1) };
+    let (_second, second_target) = target("second-target");
+    for user in [None, Some(other)] {
+        let second = OutwardForward { id: "second".into(), unix: run.join("second.sock"), tcp: None, user };
+        let error = h.client.put_outward_forward(second.clone(), second_target.clone()).await.unwrap_err();
+        assert_eq!(agent_error(&error).kind, ErrorKind::Conflict, "{error}");
+        assert!(!second.unix.exists());
+    }
+    let same = OutwardForward { id: "second".into(), unix: run.join("second.sock"), tcp: None, user: Some(user) };
+    h.client.put_outward_forward(same, second_target).await.unwrap();
+}
+
 // One state model: each forward, outward or inward, is its own resource that can
 // be read back and listed. PUT is an idempotent upsert: repeating it changes
 // nothing and keeps live streams; changing only TCP keeps the Unix binding and

@@ -532,8 +532,12 @@ async fn listen(forward: &OutwardForward, s: &Arc<Shared>, old: Option<&Listener
         None
     };
     let unix = if let Some(old) = old.filter(|old| old.unix.path == forward.unix) {
-        if old.forward.user != forward.user {
-            crate::socket::admit(&forward.unix, forward.user)?;
+        if old.forward.user != forward.user
+            && let Err(error) = crate::socket::admit(&forward.unix, forward.user)
+        {
+            // The listener stays as it was, so its socket and directory do too.
+            let _ = crate::socket::admit(&forward.unix, old.forward.user);
+            return Err(error);
         }
         old.unix.clone()
     } else {
@@ -638,6 +642,15 @@ async fn put_outward(State(s): State<Arc<Shared>>, Path(id): Path<String>, Json(
     let old = settings.outward.get(&id);
     if old.is_some_and(|old| old.forward == forward && !old.task.is_finished()) {
         return Ok(StatusCode::OK);
+    }
+    // The directory's group and mode admit one user, so every forward in it names the same one.
+    if let Some(other) = settings
+        .outward
+        .iter()
+        .find(|(other, l)| **other != id && l.forward.unix.parent() == forward.unix.parent() && l.forward.user != forward.user)
+    {
+        let message = format!("forward {:?} in the same directory names another user", other.0);
+        return Err(AgentError::new(OP, &id, ErrorKind::Conflict, message));
     }
     let capture = settings.capture.is_some();
     if capture && forward.tcp.is_some_and(|a| crate::egress::RESERVED_PORTS.contains(&a.port())) {

@@ -58,7 +58,7 @@ pub struct Inward {
 
 /// The endpoint an outward exposure makes in the vessel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Guest {
     /// An absolute Unix socket path in the vessel. The agent makes its
     /// directory, which must not exist as anyone else's.
@@ -186,4 +186,18 @@ pub enum ExposureErrorCode {
     Refused,
     /// The destination's name did not resolve when set. Set it again to retry.
     Unresolved,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Only a Unix guest takes a user; a guest name given one is refused, not
+    // taken with the user silently dropped.
+    #[test]
+    fn only_a_unix_guest_takes_a_user() {
+        let unix: Guest = serde_json::from_value(serde_json::json!({ "unix": "/run/crew.sock", "user": "1:2" })).unwrap();
+        assert_eq!(unix, Guest::Unix { unix: "/run/crew.sock".into(), user: Some(crate::User { uid: 1, gid: 2 }) });
+        assert!(serde_json::from_value::<Guest>(serde_json::json!({ "name": "forge.test", "port": 443, "user": "1:2" })).is_err());
+    }
 }
