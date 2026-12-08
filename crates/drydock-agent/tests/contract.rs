@@ -244,7 +244,8 @@ async fn an_outward_forwards_user_changes_in_place_or_is_refused() {
 }
 
 // Forwards sharing a directory name the same user, since the directory admits
-// only one: another is refused, whether it names a user or none.
+// only one: another is refused, whether it names a user or none. Another for
+// the same user leaves the directory open to the first.
 #[tokio::test]
 async fn forwards_in_one_directory_name_the_same_user() {
     let h = harness(false, "test-build").await;
@@ -269,8 +270,17 @@ async fn forwards_in_one_directory_name_the_same_user() {
         assert_eq!(agent_error(&error).kind, ErrorKind::Conflict, "{error}");
         assert!(!second.unix.exists());
     }
+    // Another forward for the same user never closes the directory to the
+    // first, even when its own bind fails.
+    use std::os::unix::fs::MetadataExt;
+    let admitting = || std::fs::symlink_metadata(&run).unwrap().mode() & 0o7777 == 0o710;
+    std::fs::write(run.join("occupied"), b"not a socket").unwrap();
+    let occupied = OutwardForward { id: "second".into(), unix: run.join("occupied"), tcp: None, user: Some(user) };
+    h.client.put_outward_forward(occupied, second_target.clone()).await.unwrap_err();
+    assert!(admitting());
     let same = OutwardForward { id: "second".into(), unix: run.join("second.sock"), tcp: None, user: Some(user) };
     h.client.put_outward_forward(same, second_target).await.unwrap();
+    assert!(admitting());
 }
 
 // One state model: each forward, outward or inward, is its own resource that can

@@ -543,7 +543,7 @@ async fn listen(forward: &OutwardForward, s: &Arc<Shared>, old: Option<&Listener
         }
         old.unix.clone()
     } else {
-        crate::socket::private_directory(forward.unix.parent().ok_or_else(|| invalid("socket requires a run directory"))?)?;
+        crate::socket::socket_directory(forward.unix.parent().ok_or_else(|| invalid("socket requires a run directory"))?, forward.user)?;
         let unix = match UnixListener::bind(&forward.unix) {
             Ok(listener) => listener,
             Err(error) => {
@@ -651,6 +651,7 @@ async fn put_outward(State(s): State<Arc<Shared>>, Path(id): Path<String>, Json(
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(unix.parent()?).ok().map(|m| (m.dev(), m.ino()))
     };
+    // A directory that does not exist yet holds no forward, so cannot conflict.
     let here = directory(&forward.unix);
     if let Some(other) = settings
         .outward
