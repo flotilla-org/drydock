@@ -21,6 +21,27 @@ pub fn private_directory(path: &Path) -> io::Result<()> {
     })();
     result.map_err(|e| crate::error::context("socket.directory", path.display(), e))
 }
+/// Lets `user`, and no other user but root, connect to the socket at `path`
+/// in a directory [`private_directory`] made: the socket becomes the user's,
+/// mode 0600, and the directory, still the agent's, lets only the user's group
+/// search it. Without a user, both are the agent's alone again.
+pub fn admit(path: &Path, user: Option<drydock_protocol::User>) -> io::Result<()> {
+    let result = (|| {
+        let directory = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket requires a run directory"))?;
+        let (uid, gid, mode) = match user {
+            // chown takes -1 to mean "unchanged", which would leave the socket the agent's.
+            Some(user) if user.uid == u32::MAX || user.gid == u32::MAX => {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "a user's uid and gid must each be below 4294967295"));
+            }
+            Some(user) => (user.uid, user.gid, 0o710),
+            None => (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw(), 0o700),
+        };
+        std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
+        std::os::unix::fs::lchown(directory, None, Some(gid))?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode))
+    })();
+    result.map_err(|e| crate::error::context("socket.user", path.display(), e))
+}
 pub fn protect(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| crate::error::context("socket.permissions", path.display(), e))

@@ -9,7 +9,7 @@ use tokio::{
 };
 
 fn forward(h: &Harness, id: &str) -> OutwardForward {
-    OutwardForward { id: id.into(), unix: h.dir.path().join(id), tcp: None }
+    OutwardForward { id: id.into(), unix: h.dir.path().join(id), tcp: None, user: None }
 }
 fn segment(id: &str) -> String {
     percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC).to_string()
@@ -108,9 +108,6 @@ async fn forwards_are_transparent_and_dynamic() {
         let task2 = tokio::spawn(echo(UnixListener::bind(&endpoint2).unwrap()));
         let guest = forward(&h, "reverse");
         h.client.put_outward_forward(guest.clone(), Endpoint::Unix(endpoint2)).await.unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::metadata(&guest.unix).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(h.dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
         let mut reverse: ByteStream = Box::new(UnixStream::connect(&guest.unix).await.unwrap());
         for (index, bytes) in messages.iter().enumerate() {
             exchange(&mut active, bytes).await;
@@ -135,6 +132,74 @@ async fn forwards_are_transparent_and_dynamic() {
         task.abort();
         task2.abort();
     }
+}
+
+// A forward that names no user is as before: nothing about a user crosses
+// the wire, and the socket and the directory the agent makes for it are the
+// agent's alone.
+#[tokio::test]
+async fn an_outward_forward_naming_no_user_is_the_agents_alone() {
+    use std::os::unix::fs::MetadataExt;
+    let h = harness(false, "test-build").await;
+    let target = h.dir.path().join("target");
+    let task = tokio::spawn(echo(UnixListener::bind(&target).unwrap()));
+    let f = OutwardForward { id: "plain".into(), unix: h.dir.path().join("run").join("plain.sock"), tcp: None, user: None };
+    h.client.put_outward_forward(f.clone(), Endpoint::Unix(target)).await.unwrap();
+    let (status, _, body) = raw(&h, "GET", "/forwards/outward/plain", &[], bytes::Bytes::new()).await;
+    assert_eq!(status, 200);
+    let read: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(read, serde_json::json!({ "id": "plain", "unix": f.unix, "tcp": null }));
+    let (uid, gid) = (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw());
+    let socket = std::fs::symlink_metadata(&f.unix).unwrap();
+    assert_eq!((socket.uid(), socket.gid(), socket.mode() & 0o7777), (uid, gid, 0o600));
+    let directory = std::fs::symlink_metadata(f.unix.parent().unwrap()).unwrap();
+    assert_eq!((directory.uid(), directory.mode() & 0o7777), (uid, 0o700));
+    let mut stream: ByteStream = Box::new(UnixStream::connect(&f.unix).await.unwrap());
+    exchange(&mut stream, b"unchanged").await;
+    task.abort();
+}
+
+// A forward that names a user lets that user, and no other user but root,
+// connect: the socket becomes the user's, mode 0600, in a directory that stays
+// the agent's and that only the user's group may search. An unprivileged
+// agent can name only its own user, so without root this shows the ownership
+// and modes that keep others out, and that the named user connects.
+#[tokio::test]
+async fn an_outward_forward_admits_the_user_it_names() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let h = harness(false, "test-build").await;
+    let root = rustix::process::geteuid().is_root();
+    let user = if root {
+        // The named user must reach the run directory from the harness's.
+        std::fs::set_permissions(h.dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+        drydock_protocol::User { uid: 65534, gid: 65534 }
+    } else {
+        drydock_protocol::User { uid: rustix::process::geteuid().as_raw(), gid: rustix::process::getegid().as_raw() }
+    };
+    let target = h.dir.path().join("target");
+    let task = tokio::spawn(echo(UnixListener::bind(&target).unwrap()));
+    let f = OutwardForward { id: "crew".into(), unix: h.dir.path().join("run").join("crew.sock"), tcp: None, user: Some(user) };
+    h.client.put_outward_forward(f.clone(), Endpoint::Unix(target)).await.unwrap();
+    assert_eq!(h.client.outward_forward("crew").await.unwrap(), f);
+    let socket = std::fs::symlink_metadata(&f.unix).unwrap();
+    assert_eq!((socket.uid(), socket.gid(), socket.mode() & 0o7777), (user.uid, user.gid, 0o600));
+    let directory = std::fs::symlink_metadata(f.unix.parent().unwrap()).unwrap();
+    let agent = rustix::process::geteuid().as_raw();
+    assert_eq!((directory.uid(), directory.gid(), directory.mode() & 0o7777), (agent, user.gid, 0o710));
+    let connect = |user| {
+        let script = format!("printf ping | '{}' --bridge --socket '{}'", env!("CARGO_BIN_EXE_drydock-agent"), f.unix.display());
+        h.client.spawn(drydock_agent::Exec { user: Some(user), ..shell(&script) })
+    };
+    let (stdout, stderr, exit) = output(connect(user).await.unwrap().output().await.unwrap()).await;
+    assert!(exit.success(), "{}", String::from_utf8_lossy(&stderr));
+    assert_eq!(stdout, b"ping");
+    if root {
+        let other = drydock_protocol::User { uid: 65533, gid: 65533 };
+        let (stdout, stderr, exit) = output(connect(other).await.unwrap().output().await.unwrap()).await;
+        assert!(!exit.success() && stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("Permission denied"), "{}", String::from_utf8_lossy(&stderr));
+    }
+    task.abort();
 }
 
 // One state model: each forward, outward or inward, is its own resource that can
@@ -220,7 +285,7 @@ async fn isolation_and_endpoint_ownership() {
     // client, which claims none of them: those IDs are not in its registry.
     for (index, id) in ["private".to_owned(), endpoint.display().to_string()].into_iter().enumerate() {
         let unix = b.dir.path().join(format!("attack-{index}"));
-        let body = serde_json::to_vec(&OutwardForward { id: id.clone(), unix: unix.clone(), tcp: None }).unwrap();
+        let body = serde_json::to_vec(&OutwardForward { id: id.clone(), unix: unix.clone(), tcp: None, user: None }).unwrap();
         let uri = format!("/forwards/outward/{}", segment(&id));
         assert_eq!(raw(&b, "PUT", &uri, &[("content-type", "application/json")], body).await.0, 201);
         let _attack = UnixStream::connect(&unix).await.unwrap();
@@ -273,7 +338,7 @@ fn forward_operation_sequences(tc: hegel::TestCase) {
             let unix = h.dir.path().join(format!("guest-{index}-{op}"));
             let result = match op {
                 0 | 1 => {
-                    let f = OutwardForward { id: id.clone(), unix, tcp: None };
+                    let f = OutwardForward { id: id.clone(), unix, tcp: None, user: None };
                     let result = h.client.put_outward_forward(f.clone(), endpoint(index)).await;
                     if result.is_ok() {
                         model.insert(id, f);
@@ -288,11 +353,15 @@ fn forward_operation_sequences(tc: hegel::TestCase) {
                     }
                     continue;
                 }
-                3 => h.client.put_outward_forward(OutwardForward { id: String::new(), unix, tcp: None }, endpoint(index)).await,
-                4 => h.client.put_outward_forward(OutwardForward { id: "x".repeat(1025), unix, tcp: None }, endpoint(index)).await,
-                5 => h.client.put_outward_forward(OutwardForward { id: "a\nb".into(), unix, tcp: None }, endpoint(index)).await,
+                3 => h.client.put_outward_forward(OutwardForward { id: String::new(), unix, tcp: None, user: None }, endpoint(index)).await,
+                4 => {
+                    h.client
+                        .put_outward_forward(OutwardForward { id: "x".repeat(1025), unix, tcp: None, user: None }, endpoint(index))
+                        .await
+                }
+                5 => h.client.put_outward_forward(OutwardForward { id: "a\nb".into(), unix, tcp: None, user: None }, endpoint(index)).await,
                 6 => {
-                    let f = OutwardForward { id: id.clone(), unix, tcp: Some("0.0.0.0:0".parse().unwrap()) };
+                    let f = OutwardForward { id: id.clone(), unix, tcp: Some("0.0.0.0:0".parse().unwrap()), user: None };
                     h.client.put_outward_forward(f, endpoint(index)).await
                 }
                 _ => {
@@ -340,7 +409,7 @@ async fn tcp_endpoints_and_refused_upserts() {
         exchange(&mut loopback, b"TCP in forward").await;
         let occupied = h.dir.path().join("occupied");
         std::fs::write(&occupied, b"do not replace").unwrap();
-        let bad = OutwardForward { id: "configured".into(), unix: occupied.clone(), tcp: f.tcp };
+        let bad = OutwardForward { id: "configured".into(), unix: occupied.clone(), tcp: f.tcp, user: None };
         let error = h.client.put_outward_forward(bad, Endpoint::Tcp(endpoint)).await.unwrap_err();
         assert_error(error, std::io::ErrorKind::AddrInUse, "forward.listen", "occupied");
         assert_eq!(h.client.outward_forward("configured").await.unwrap(), f);
@@ -539,7 +608,7 @@ async fn outward_forwards_reject_unspecified_and_nonloopback_addresses() {
     let _listener = UnixListener::bind(&endpoint).unwrap();
     for address in ["0.0.0.0:9000", "[::]:9000", "192.0.2.1:9000", "[2001:db8::1]:9000"] {
         let unix = h.dir.path().join("guest-listener");
-        let f = OutwardForward { id: "concrete".into(), unix: unix.clone(), tcp: Some(address.parse().unwrap()) };
+        let f = OutwardForward { id: "concrete".into(), unix: unix.clone(), tcp: Some(address.parse().unwrap()), user: None };
         let error = h.client.put_outward_forward(f, Endpoint::Unix(endpoint.clone())).await.unwrap_err();
         let detail = assert_error(error, std::io::ErrorKind::InvalidInput, "forward.listen", "guest-listener");
         assert!(detail.message.contains("loopback"), "{detail}");
@@ -715,7 +784,7 @@ async fn a_reader_resumes_from_its_cursor_after_a_dropped_stream() {
 /// connections.
 async fn unclaimed_forward(h: &Harness, id: &str) -> std::path::PathBuf {
     let unix = h.dir.path().join(id);
-    let body = serde_json::to_vec(&OutwardForward { id: id.into(), unix: unix.clone(), tcp: None }).unwrap();
+    let body = serde_json::to_vec(&OutwardForward { id: id.into(), unix: unix.clone(), tcp: None, user: None }).unwrap();
     let (status, _, _) = raw(h, "PUT", &format!("/forwards/outward/{}", segment(id)), &[("content-type", "application/json")], body).await;
     assert_eq!(status, 201);
     unix

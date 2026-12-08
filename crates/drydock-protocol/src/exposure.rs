@@ -60,8 +60,16 @@ pub struct Inward {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(untagged)]
 pub enum Guest {
-    /// An absolute Unix socket path in the vessel.
-    Unix { unix: String },
+    /// An absolute Unix socket path in the vessel. The agent makes its
+    /// directory, which must not exist as anyone else's.
+    Unix {
+        unix: String,
+        /// Who may connect to it, `uid:gid`, besides root in the vessel;
+        /// absent, only the agent's user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schema(value_type = Option<String>, pattern = "^[0-9]+:[0-9]+$")]
+        user: Option<crate::User>,
+    },
     /// A DNS name in the vessel: drydock gives it a free loopback address and
     /// its hosts-file line, and listens there on `port`.
     Name { name: HostAddress, port: Port },
