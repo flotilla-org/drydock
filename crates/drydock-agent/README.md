@@ -844,7 +844,9 @@ use mode 0600 within an agent-owned 0700 directory. A forward naming a `user`
 gives its socket to that user, still mode 0600, and its directory, still the
 agent's, mode 0710 with the user's group, so no other non-root user reaches
 it; the user's process must run with that group. Forwards sharing a directory
-must name the same user, or none; another is refused with 409. An
+must name the same user, or none; another is refused with 409. Removing the
+last of them leaves the emptied directory admitting that group until a forward
+naming no user resets it to 0700; it holds no socket the group can use. An
 unprivileged agent can name only its own uid and a group it is in. The optional
 loopback TCP listener is reachable by every guest UID. Providers that need guest
 UID separation must omit loopback TCP.
