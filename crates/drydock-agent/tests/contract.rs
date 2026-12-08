@@ -260,8 +260,11 @@ async fn forwards_in_one_directory_name_the_same_user() {
     h.client.put_outward_forward(first, first_target).await.unwrap();
     let other = drydock_protocol::User { uid: user.uid, gid: user.gid.wrapping_add(1) };
     let (_second, second_target) = target("second-target");
-    for user in [None, Some(other)] {
-        let second = OutwardForward { id: "second".into(), unix: run.join("second.sock"), tcp: None, user };
+    // Another spelling of the directory is the same directory.
+    let respelled = h.dir.path().join("elsewhere").join("..").join("run");
+    std::fs::create_dir(h.dir.path().join("elsewhere")).unwrap();
+    for (unix, user) in [(run.join("second.sock"), None), (run.join("second.sock"), Some(other)), (respelled.join("second.sock"), None)] {
+        let second = OutwardForward { id: "second".into(), unix, tcp: None, user };
         let error = h.client.put_outward_forward(second.clone(), second_target.clone()).await.unwrap_err();
         assert_eq!(agent_error(&error).kind, ErrorKind::Conflict, "{error}");
         assert!(!second.unix.exists());

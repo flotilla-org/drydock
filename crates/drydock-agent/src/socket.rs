@@ -36,9 +36,15 @@ pub fn admit(path: &Path, user: Option<drydock_protocol::User>) -> io::Result<()
             Some(user) => (user.uid, user.gid, 0o710),
             None => (rustix::process::geteuid().as_raw(), rustix::process::getegid().as_raw(), 0o700),
         };
+        let narrow = || std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode));
+        // Narrow the directory before anything else and widen it last, so no
+        // step leaves it open to more than either user.
+        if user.is_none() {
+            narrow()?;
+        }
         std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
         std::os::unix::fs::lchown(directory, None, Some(gid))?;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode))
+        narrow()
     })();
     result.map_err(|e| crate::error::context("socket.user", path.display(), e))
 }
