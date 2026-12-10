@@ -19,9 +19,9 @@ pub const ACTIVITY_PERIOD: Duration = Duration::from_secs(10);
 /// The reply to `GET /activity`: the latest sample.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Activity {
-    /// Whether this agent observes processes on its platform. Only Linux
-    /// does; elsewhere nothing was looked at, so every other field is empty
-    /// and an empty `trees` says nothing about what runs.
+    /// Whether this agent observed the vessel's processes. Only Linux does,
+    /// and only while `/proc` shows the agent itself; otherwise nothing was
+    /// looked at, so `trees` is empty and says nothing about what runs.
     pub observed: bool,
     /// When the latest sample was taken, in Unix milliseconds. Absent before
     /// the first.
@@ -63,7 +63,9 @@ pub struct ProcessTree {
     /// at the window's start is unknown: in the agent's first sample, and for
     /// a tree that became one during the window but started before it (a
     /// process whose parent exited). A tree that started within the window
-    /// used all its CPU within it.
+    /// used all its CPU within it. When a process leaves the tree (it is
+    /// reparented, or exits without anyone in the tree waiting for it), the
+    /// CPU it used goes with it, so the figure can understate the window.
     #[serde(default)]
     pub window_cpu_ms: Option<u64>,
     /// The latest sample at which the tree had used CPU in its window, in
@@ -149,6 +151,12 @@ mod linux {
             let since_boot = self.ms(now_ticks);
             let boot_ms = *self.boot_ms.get_or_insert_with(|| boot_time_ms().unwrap_or_else(|| now_ms.saturating_sub(since_boot)));
             let procs = processes();
+            // An unreadable `/proc`, or one that hides the agent itself, is no
+            // sight of the vessel: say so, rather than report nothing running.
+            if !procs.contains_key(&std::process::id()) {
+                tracing::warn!("process activity unobserved: /proc does not show this agent");
+                return Activity { observed: false, sampled_at_ms: Some(now_ms), ..Activity::default() };
+            }
             let base = base(&procs);
             // Each process's root, walking up until the parent is a base process.
             let mut roots: HashMap<u32, u32> = HashMap::new();
@@ -261,7 +269,8 @@ mod linux {
         let seconds: u64 = stat.lines().find_map(|line| line.strip_prefix("btime "))?.trim().parse().ok()?;
         Some(seconds * 1000)
     }
-    /// Clock ticks since boot, on the clock process start times count in.
+    /// Clock ticks since boot, on the clock process start times count in:
+    /// boot time, suspend included, as `starttime` is on current kernels.
     fn uptime_ticks(ticks: u64) -> u64 {
         let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
         (now.tv_sec as u64).saturating_mul(ticks) + now.tv_nsec as u64 * ticks / 1_000_000_000

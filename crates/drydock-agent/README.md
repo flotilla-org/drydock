@@ -596,9 +596,9 @@ Roots' command lines can carry secrets passed as arguments; like everything
 else on the control socket, they reach only drydock, the socket's one trusted
 client.
 
-Only Linux is observed, from `/proc`. Elsewhere `observed` is false and the
-other fields are empty, so an empty `trees` there says nothing about what
-runs.
+Only Linux is observed, from `/proc`. Elsewhere, and on Linux whenever
+`/proc` does not show the agent itself, `observed` is false and `trees` is
+empty, which then says nothing about what runs.
 
 ### Configuration, forwards and restarts
 

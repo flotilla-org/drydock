@@ -828,6 +828,8 @@ async fn sample_activity(s: Arc<Shared>) {
     }
 }
 /// The latest sample, its roots named by the agent's processes and services.
+/// They are looked up now, not at the sample: a root that exited since and
+/// whose PID a new agent process took would be named after that process.
 async fn activity(State(s): State<Arc<Shared>>) -> Json<crate::Activity> {
     let mut activity = s.activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if activity.trees.is_empty() {
