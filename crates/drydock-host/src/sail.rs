@@ -534,6 +534,8 @@ fn oci_ref(reference: &str) -> String {
         Some((first, rest)) => (first, Some(rest)),
         None => (reference, None),
     };
+    // Repository components are lowercase only, so a first segment with an
+    // uppercase letter can only be a registry host; the SDK reads it so too.
     let host = first.contains(['.', ':']) || first == "localhost" || first.chars().any(|c| c.is_ascii_uppercase());
     let (registry, repository) = match rest {
         Some(rest) if host => (first, rest),
@@ -991,6 +993,8 @@ mod tests {
             (format!("index.docker.io/library/debian@{digest}"), format!("docker.io/library/debian@{digest}")),
             (format!("public.ecr.aws/docker/library/debian@{digest}"), format!("public.ecr.aws/docker/library/debian@{digest}")),
             (format!("localhost:5000/tool@{digest}"), format!("localhost:5000/tool@{digest}")),
+            (format!("debian:12@{digest}"), format!("docker.io/library/debian:12@{digest}")),
+            (format!("Registry/tool@{digest}"), format!("Registry/tool@{digest}")),
         ] {
             assert_eq!(oci_ref(&given), sent);
         }
