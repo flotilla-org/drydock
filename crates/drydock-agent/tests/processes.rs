@@ -182,19 +182,28 @@ async fn a_process_has_its_users_login_identity() {
     let process = client.spawn(Exec { user, ..shell(script) }).await.unwrap();
     let (stdout, stderr, exit) = output(process.output().await.unwrap()).await;
     assert!(exit.success(), "{}", String::from_utf8_lossy(&stderr));
-    let (name, home) = passwd(uid);
-    assert_eq!(String::from_utf8(stdout).unwrap(), format!("{home}|{name}|{name}|unset|unset|kept"));
-}
-/// The name and home in `uid`'s passwd entry, as `id` and the shell's tilde read it.
-fn passwd(uid: u32) -> (String, String) {
-    let run = |script: String| {
-        let out = std::process::Command::new("/bin/sh").arg("-c").arg(script).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    let expected = match passwd(uid) {
+        Some((name, home)) => format!("{home}|{name}|{name}|unset|unset|kept"),
+        // No entry: no name to give, and the engine's home for it.
+        None => "/|unset|unset|unset|unset|kept".to_string(),
     };
-    let name = run(format!("id -un {uid}"));
-    let home = run(format!("eval echo ~{name}"));
-    (name, home)
+    assert_eq!(String::from_utf8(stdout).unwrap(), expected);
+}
+
+/// The name and home in `uid`'s passwd entry, as `getent` reads it through
+/// the system's lookup; `None` where it has none (getent's exit status 2).
+fn passwd(uid: u32) -> Option<(String, String)> {
+    let out = std::process::Command::new("getent").arg("passwd").arg(uid.to_string()).output().unwrap();
+    match out.status.code() {
+        Some(0) => {
+            let line = String::from_utf8(out.stdout).unwrap();
+            // name:password:uid:gid:gecos:home:shell
+            let fields: Vec<&str> = line.trim_end().split(':').collect();
+            Some((fields[0].to_string(), fields[5].to_string()))
+        }
+        Some(2) => None,
+        _ => panic!("getent passwd {uid}: {}", String::from_utf8_lossy(&out.stderr)),
+    }
 }
 
 // A process started for a caller holds no CAP_NET_ADMIN, though it runs as
