@@ -452,6 +452,7 @@ impl Sail {
             loop {
                 match build.status {
                     builder::READY => return Ok(()),
+                    // An ended build has nothing to withdraw; submit it again.
                     builder::FAILED if build.retryable => break,
                     builder::FAILED => {
                         let message = if build.error_message.is_empty() { "the build failed" } else { &build.error_message };
