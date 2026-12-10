@@ -11,7 +11,12 @@
 use drydock_protocol::User;
 use std::ffi::{CStr, OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
 use tokio::process::Command;
+
+/// The environment a caller's process starts from: the agent's own, unless a
+/// stand-in vessel names another ([`crate::Agent::with_environment`]).
+pub(crate) type Inherited = Option<Arc<[(OsString, OsString)]>>;
 
 /// What names the user a process runs as, set from its passwd entry.
 const IDENTITY: [&str; 3] = ["HOME", "USER", "LOGNAME"];
@@ -29,9 +34,21 @@ const AGENTS_OWN: [&str; 6] = ["MAIL", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XD
 /// stays. A user with no passwd entry has no name or home to give: the
 /// process starts without `HOME`, `USER` and `LOGNAME` rather than with the
 /// agent's.
-pub(crate) fn confine(command: &mut Command, user: Option<User>) -> std::io::Result<()> {
+pub(crate) fn confine(command: &mut Command, user: Option<User>, inherited: &Inherited) -> std::io::Result<()> {
+    let explicit: Vec<(OsString, Option<OsString>)> =
+        command.as_std().get_envs().map(|(name, value)| (name.to_owned(), value.map(OsStr::to_owned))).collect();
+    if let Some(inherited) = inherited {
+        command.env_clear().envs(inherited.iter().cloned());
+        for (name, value) in &explicit {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+    }
     if let Some(user) = user {
-        login_environment(command, login(user.uid)?);
+        let chosen: Vec<OsString> = explicit.into_iter().map(|(name, _)| name).collect();
+        login_environment(command, login(user.uid)?, &chosen);
     }
     #[cfg(target_os = "linux")]
     if needs_drop()? {
@@ -90,9 +107,8 @@ pub(crate) fn login(uid: u32) -> std::io::Result<Option<Login>> {
 }
 
 /// Give `command` the login identity `entry` describes, in place of the
-/// agent's, leaving each variable the command already sets.
-fn login_environment(command: &mut Command, entry: Option<Login>) {
-    let explicit: Vec<OsString> = command.as_std().get_envs().map(|(name, _)| name.to_owned()).collect();
+/// agent's, leaving each variable the caller chose (`explicit`).
+fn login_environment(command: &mut Command, entry: Option<Login>, explicit: &[OsString]) {
     let chosen = |name: &str| explicit.iter().any(|set| set == name);
     for name in IDENTITY.iter().chain(&AGENTS_OWN).filter(|name| !chosen(name)) {
         command.env_remove(name);
@@ -177,7 +193,7 @@ fn become_user(user: User) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod login_tests {
-    use super::{Login, login, login_environment};
+    use super::{Login, confine, login, login_environment};
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use tokio::process::Command;
@@ -198,7 +214,7 @@ mod login_tests {
         let entry = Login { name: "crew".into(), home: "/home/crew".into() };
         let mut command = Command::new("true");
         command.env("XDG_CONFIG_HOME", "/chosen/config");
-        login_environment(&mut command, Some(entry));
+        login_environment(&mut command, Some(entry), &["XDG_CONFIG_HOME".into()]);
         let set = environment(&command);
         assert_eq!(set["HOME"].as_deref(), Some("/home/crew"));
         assert_eq!(set["USER"].as_deref(), Some("crew"));
@@ -214,7 +230,7 @@ mod login_tests {
     fn a_callers_home_stays() {
         let mut command = Command::new("true");
         command.env("HOME", "/caller/home");
-        login_environment(&mut command, Some(Login { name: "crew".into(), home: "/home/crew".into() }));
+        login_environment(&mut command, Some(Login { name: "crew".into(), home: "/home/crew".into() }), &["HOME".into()]);
         assert_eq!(environment(&command)["HOME"].as_deref(), Some("/caller/home"));
     }
 
@@ -223,11 +239,28 @@ mod login_tests {
     #[test]
     fn a_user_without_an_entry_goes_without() {
         let mut command = Command::new("true");
-        login_environment(&mut command, None);
+        login_environment(&mut command, None, &[]);
         let set = environment(&command);
         for removed in ["HOME", "USER", "LOGNAME"] {
             assert_eq!(set[removed], None, "{removed}");
         }
+    }
+
+    // A stand-in's environment replaces the agent's own as the base; what the
+    // caller set still stands over it, and the user's identity over the base.
+    #[test]
+    fn an_inherited_environment_is_the_base_the_caller_and_login_override() {
+        let inherited: super::Inherited =
+            Some([("HOME", "/agents/home"), ("KEPT", "base"), ("CHOSEN", "base")].map(|(k, v)| (k.into(), v.into())).into());
+        let mut command = Command::new("true");
+        command.env("CHOSEN", "caller").env_remove("KEPT");
+        let uid = rustix::process::geteuid().as_raw();
+        confine(&mut command, Some(drydock_protocol::User { uid, gid: rustix::process::getegid().as_raw() }), &inherited).unwrap();
+        let set = environment(&command);
+        assert_eq!(set["CHOSEN"].as_deref(), Some("caller"));
+        assert_eq!(set["KEPT"], None);
+        let home = login(uid).unwrap().map(|entry| entry.home.to_string_lossy().into_owned());
+        assert_eq!(set.get("HOME").cloned().flatten(), home);
     }
 
     #[test]
