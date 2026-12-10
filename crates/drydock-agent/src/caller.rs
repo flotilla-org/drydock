@@ -31,9 +31,9 @@ const AGENTS_OWN: [&str; 6] = ["MAIL", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XD
 /// A named user's process gets that user's login identity in place of the
 /// agent's (see the module comment). A variable the command already sets,
 /// from the agent's configuration or the request, is the caller's choice and
-/// stays. A user with no passwd entry has no name or home to give: the
-/// process starts without `HOME`, `USER` and `LOGNAME` rather than with the
-/// agent's.
+/// stays. A user with no passwd entry has no name to give, and its `HOME` is
+/// `/`, as a container engine's own exec gives it (runc's rule), never the
+/// agent's: tools that need a home then find one, though not a writable one.
 pub(crate) fn confine(command: &mut Command, user: Option<User>, inherited: &Inherited) -> std::io::Result<()> {
     let explicit: Vec<(OsString, Option<OsString>)> =
         command.as_std().get_envs().map(|(name, value)| (name.to_owned(), value.map(OsStr::to_owned))).collect();
@@ -113,11 +113,13 @@ fn login_environment(command: &mut Command, entry: Option<Login>, explicit: &[Os
     for name in IDENTITY.iter().chain(&AGENTS_OWN).filter(|name| !chosen(name)) {
         command.env_remove(name);
     }
-    if let Some(entry) = entry {
-        for (name, value) in [("HOME", &entry.home), ("USER", &entry.name), ("LOGNAME", &entry.name)] {
-            if !chosen(name) {
-                command.env(name, value);
-            }
+    let identity = match &entry {
+        Some(entry) => vec![("HOME", entry.home.as_os_str()), ("USER", entry.name.as_os_str()), ("LOGNAME", entry.name.as_os_str())],
+        None => vec![("HOME", OsStr::new("/"))],
+    };
+    for (name, value) in identity {
+        if !chosen(name) {
+            command.env(name, value);
         }
     }
 }
@@ -234,14 +236,15 @@ mod login_tests {
         assert_eq!(environment(&command)["HOME"].as_deref(), Some("/caller/home"));
     }
 
-    // A user without a passwd entry has no identity to give, and is not given
-    // the agent's.
+    // A user without a passwd entry has no name, and the engine's home for
+    // it, `/`; never the agent's.
     #[test]
-    fn a_user_without_an_entry_goes_without() {
+    fn a_user_without_an_entry_gets_the_root_directory_as_home() {
         let mut command = Command::new("true");
         login_environment(&mut command, None, &[]);
         let set = environment(&command);
-        for removed in ["HOME", "USER", "LOGNAME"] {
+        assert_eq!(set["HOME"].as_deref(), Some("/"));
+        for removed in ["USER", "LOGNAME"] {
             assert_eq!(set[removed], None, "{removed}");
         }
     }
