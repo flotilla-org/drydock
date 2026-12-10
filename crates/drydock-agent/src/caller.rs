@@ -38,6 +38,7 @@ const AGENTS_OWN: [&str; 6] = ["MAIL", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XD
 /// `entry` is the user's passwd entry from [`lookup`], made before the spawn
 /// so that a slow NSS backend never stalls the thread that spawns.
 pub(crate) fn confine(command: &mut Command, user: Option<User>, entry: Option<Login>, inherited: &Inherited) -> std::io::Result<()> {
+    debug_assert!(user.is_some() || entry.is_none(), "an entry belongs to a named user");
     let explicit: Vec<(OsString, Option<OsString>)> =
         command.as_std().get_envs().map(|(name, value)| (name.to_owned(), value.map(OsStr::to_owned))).collect();
     if let Some(inherited) = inherited {
