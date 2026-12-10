@@ -588,7 +588,9 @@ tree used since the sample before (`window_ms`), absent where its CPU then is
 unknown: in the first sample, and for a tree that was part of another one
 then. `last_active_at_ms` is the latest sample in which it was above zero;
 absent means not seen active since the agent began watching the tree (which
-restarts with the agent), so it is unknown, not idle.
+restarts with the agent), so it is unknown, not idle. A sample that fails is
+logged and skipped, so `sampled_at_ms` older than a period or two says the
+sample shown is stale.
 
 Roots' command lines can carry secrets passed as arguments; like everything
 else on the control socket, they reach only drydock, the socket's one trusted
