@@ -67,8 +67,9 @@ pub struct ProcessTree {
     #[serde(default)]
     pub window_cpu_ms: Option<u64>,
     /// The latest sample at which the tree had used CPU in its window, in
-    /// Unix milliseconds. Absent if it has used none since the agent has seen
-    /// it.
+    /// Unix milliseconds. Absent if it has used none since the agent began
+    /// watching it, which may be only a sample ago (the agent restarted, or
+    /// the tree split off another): absent means unknown, not idle.
     #[serde(default)]
     pub last_active_at_ms: Option<u64>,
 }
@@ -246,8 +247,8 @@ mod linux {
         if field(9)? & PF_KTHREAD != 0 {
             return None;
         }
-        let cpu = field(14)? + field(15)? + field(16)? + field(17)?;
-        Some(Proc { parent: field(4)? as u32, started: field(22)?, cpu, name })
+        let cpu = [field(14)?, field(15)?, field(16)?, field(17)?].into_iter().fold(0u64, u64::saturating_add);
+        Some(Proc { parent: u32::try_from(field(4)?).ok()?, started: field(22)?, cpu, name })
     }
     fn argv(pid: u32) -> Option<Vec<String>> {
         let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;

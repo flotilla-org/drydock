@@ -80,3 +80,18 @@ async fn a_service_names_its_tree_and_a_detached_process_is_a_tree_of_its_own() 
     rustix::process::kill_process(rustix::process::Pid::from_raw(detached as i32).unwrap(), rustix::process::Signal::KILL).unwrap();
     h.client.remove_service("napper", None).await.unwrap();
 }
+
+// A root whose name holds parentheses and spaces, which `/proc/<pid>/stat`
+// prints unescaped, is still read as one tree.
+#[tokio::test]
+async fn a_root_named_with_parentheses_is_a_tree() {
+    let h = sampling().await;
+    let program = h.vessel().join("nap) (1");
+    std::fs::copy("/bin/sleep", &program).unwrap();
+    let program = program.to_str().unwrap().to_owned();
+    let napping = h.client.spawn(Exec::new(&program, ["60"])).await.unwrap();
+    let activity = sample_with(&h, 0, |a| tree(a, |t| t.pid == napping.pid()).is_some()).await;
+    let napper = tree(&activity, |t| t.pid == napping.pid()).unwrap();
+    assert_eq!((napper.process.as_deref(), &napper.argv[..]), (Some(napping.id()), &[program, "60".into()][..]));
+    napping.remove().await.unwrap();
+}

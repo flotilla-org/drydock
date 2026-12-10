@@ -586,7 +586,9 @@ tree's live processes, and of exited descendants they waited for, so short
 commands a script runs between samples count too. `window_cpu_ms` is what the
 tree used since the sample before (`window_ms`), absent where its CPU then is
 unknown: in the first sample, and for a tree that was part of another one
-then. `last_active_at_ms` is the latest sample in which it was above zero.
+then. `last_active_at_ms` is the latest sample in which it was above zero;
+absent means not seen active since the agent began watching the tree (which
+restarts with the agent), so it is unknown, not idle.
 
 Roots' command lines can carry secrets passed as arguments; like everything
 else on the control socket, they reach only drydock, the socket's one trusted

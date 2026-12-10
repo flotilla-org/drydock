@@ -225,9 +225,11 @@ impl Agent {
         self
     }
     /// Sample process activity every `period` instead of every
-    /// [`crate::ACTIVITY_PERIOD`].
+    /// [`crate::ACTIVITY_PERIOD`]; at least every millisecond. Like the other
+    /// builders, it is called before [`Agent::run`].
     pub fn with_activity_period(mut self, period: std::time::Duration) -> Self {
-        Arc::get_mut(&mut self.shared).expect("the activity period is chosen before the agent runs").activity_period = period;
+        Arc::get_mut(&mut self.shared).expect("the activity period is chosen before the agent runs").activity_period =
+            period.max(std::time::Duration::from_millis(1));
         self
     }
     /// Serve another listener (e.g. vsock). All listeners share state.
