@@ -819,7 +819,7 @@ async fn sample_activity(s: Arc<Shared>) {
             }
             // The next sample starts afresh, as the agent's first does.
             Err(error) => {
-                tracing::warn!(%error, "process activity sample failed");
+                tracing::warn!(%error, "process activity sample failed; the next one starts afresh, with no window for any tree");
                 sampler = crate::activity::Sampler::new();
                 continue;
             }

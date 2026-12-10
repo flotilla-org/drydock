@@ -179,7 +179,7 @@ mod linux {
                     roots.insert(member, root);
                 }
                 let tree = trees.entry(root).or_default();
-                tree.0 += procs[&pid].cpu;
+                tree.0 = tree.0.saturating_add(procs[&pid].cpu);
                 tree.1 += 1;
             }
             let mut seen = HashMap::new();
