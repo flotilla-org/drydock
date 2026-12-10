@@ -416,10 +416,9 @@ impl Sail {
     /// once for an image it has built: builds are cached by content for the
     /// organization. A retryable failure is submitted again; a wait that runs
     /// out withdraws the submission, which cancels a build no one else awaits.
-    /// A transport or gRPC error while polling ends the prepare as that error,
-    /// with the build left running: drydockd reports it and the caller may
-    /// prepare again, which joins the build or finds it ready, since Sail
-    /// keys builds by content.
+    /// An error while polling withdraws the submission too, and ends the
+    /// prepare as that error; preparing again joins a build still running or
+    /// finds it ready, since Sail keys builds by content.
     async fn build(&self, reference: String, architecture: &str, c: &Credentials) -> Result<()> {
         let key = c.token().ok_or_else(|| ProtocolError::CredentialRejected { reason: format!("{SAIL} API key not delivered") })?;
         let key = key.expose();
@@ -461,16 +460,26 @@ impl Sail {
                     _ => {}
                 }
                 let nap = Duration::from_secs(if build.status == builder::QUEUED { 10 } else { 1 });
-                if tokio::time::Instant::now() + nap >= deadline {
-                    let withdraw = builder::WithdrawRequest { build_id: submitted.build_id.clone(), submissions: 1 };
-                    let sent = builder::call::<_, builder::Withdrawn>(&self.builder, "WithdrawImageBuild", key, withdraw);
-                    // Sent once: a repeat would count as a second submission leaving.
+                // Leaving the wait withdraws the submission, as Sail's SDKs do;
+                // sent once, since a repeat would count as a second one leaving.
+                let withdraw = || async {
+                    let request = builder::WithdrawRequest { build_id: submitted.build_id.clone(), submissions: 1 };
+                    let sent = builder::call::<_, builder::Withdrawn>(&self.builder, "WithdrawImageBuild", key, request);
                     let _ = tokio::time::timeout(Duration::from_secs(5), sent).await;
+                };
+                if tokio::time::Instant::now() + nap >= deadline {
+                    withdraw().await;
                     return Err(late(builder::status(build.status)));
                 }
                 tokio::time::sleep(nap).await;
                 let status = builder::StatusRequest { image_id: build.image_id.clone(), build_id: submitted.build_id.clone() };
-                build = builder::call(&self.builder, "GetImageBuildStatus", key, status).await?;
+                build = match builder::call(&self.builder, "GetImageBuildStatus", key, status).await {
+                    Ok(build) => build,
+                    Err(error) => {
+                        withdraw().await;
+                        return Err(error);
+                    }
+                };
             }
         }
     }
