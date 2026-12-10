@@ -258,7 +258,8 @@ mod login_tests {
         confine(&mut command, Some(drydock_protocol::User { uid, gid: rustix::process::getegid().as_raw() }), &inherited).unwrap();
         let set = environment(&command);
         assert_eq!(set["CHOSEN"].as_deref(), Some("caller"));
-        assert_eq!(set["KEPT"], None);
+        // Removed after the clear, it is simply absent.
+        assert_eq!(set.get("KEPT").cloned().flatten(), None);
         let home = login(uid).unwrap().map(|entry| entry.home.to_string_lossy().into_owned());
         assert_eq!(set.get("HOME").cloned().flatten(), home);
     }
