@@ -412,6 +412,10 @@ impl Sail {
     /// once for an image it has built: builds are cached by content for the
     /// organization. A retryable failure is submitted again; a wait that runs
     /// out withdraws the submission, which cancels a build no one else awaits.
+    /// A transport or gRPC error while polling ends the prepare as that error,
+    /// with the build left running: drydockd reports it and the caller may
+    /// prepare again, which joins the build or finds it ready, since Sail
+    /// keys builds by content.
     async fn build(&self, reference: String, architecture: &str, c: &Credentials) -> Result<()> {
         let key = c.token().ok_or_else(|| ProtocolError::CredentialRejected { reason: format!("{SAIL} API key not delivered") })?;
         let key = key.expose();
