@@ -418,8 +418,13 @@ impl Sail {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(self.settings.build_seconds);
         let spec =
             builder::ImageSpec { oci: Some(builder::OciImage { r#ref: reference }), architecture: builder::architecture(architecture) };
-        let late = || ProtocolError::Unavailable {
-            reason: format!("{SAIL} had not built the image within build_seconds ({}s)", self.settings.build_seconds),
+        // Sail's last word on the build, by `image.v1.ImageBuildStatus`: its
+        // only other values are unspecified (0) and building (2).
+        let late = |status: i32| ProtocolError::Unavailable {
+            reason: format!(
+                "{SAIL} had not built the image within build_seconds ({}s); its build status was {status}",
+                self.settings.build_seconds
+            ),
             retry_after: None,
             provider_error: None,
         };
@@ -428,7 +433,7 @@ impl Sail {
             if std::mem::replace(&mut resubmit, true) {
                 // A retryable failure: Sail's SDKs submit it again after a pause.
                 if tokio::time::Instant::now() + Duration::from_secs(1) >= deadline {
-                    return Err(late());
+                    return Err(late(builder::FAILED));
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -452,7 +457,7 @@ impl Sail {
                     let sent = builder::call::<_, builder::Withdrawn>(&self.builder, "WithdrawImageBuild", key, withdraw);
                     // Sent once: a repeat would count as a second submission leaving.
                     let _ = tokio::time::timeout(Duration::from_secs(5), sent).await;
-                    return Err(late());
+                    return Err(late(build.status));
                 }
                 tokio::time::sleep(nap).await;
                 let status = builder::StatusRequest { image_id: build.image_id.clone(), build_id: submitted.build_id.clone() };
@@ -998,6 +1003,51 @@ mod tests {
         ] {
             assert_eq!(oci_ref(&given), sent);
         }
+    }
+
+    // Sail's error object and statuses read as drydock's errors: a create's
+    // 409 is the unbuilt image.
+    #[test]
+    fn sails_errors() {
+        let body = br#"{"error":{"message":"image sha256:1 has not been built","type":"conflict_error"}}"#;
+        let failure = |operation, status| Failure { vendor: SAIL, operation, status, body, retry_after: None };
+        match classify(&failure("POST /v1/sailboxes", 409)) {
+            ProtocolError::Refused { reason } => {
+                assert!(reason.contains("HTTP 409: conflict_error: image sha256:1 has not been built"), "{reason}");
+                assert!(reason.contains("Sail boots only an image it has built"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match classify(&failure("POST /v1/sailboxes/sb_1/exec", 409)) {
+            ProtocolError::Refused { reason } => assert!(!reason.contains("Sail boots"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(classify(&failure("GET /v1/sailboxes/sb_1", 501)), ProtocolError::Refused { .. }));
+        let grpc = |code| builder::failure("imagebuilder BuildImage", &tonic::Status::new(code, "no"));
+        assert!(matches!(grpc(tonic::Code::Unauthenticated), ProtocolError::CredentialRejected { .. }));
+        assert!(matches!(grpc(tonic::Code::InvalidArgument), ProtocolError::Refused { .. }));
+        assert!(matches!(grpc(tonic::Code::ResourceExhausted), ProtocolError::RateLimited { .. }));
+        assert!(matches!(grpc(tonic::Code::Unavailable), ProtocolError::Unavailable { .. }));
+    }
+
+    // Who stopped or ended a Sailbox, as Sail's initiated_by and reason say.
+    #[test]
+    fn causes() {
+        let stopped = |by| {
+            let mut state = kit::observe(STATES, "paused");
+            cause(&mut state, None, by);
+            state
+        };
+        assert_eq!(stopped(Some("user")), Observation::Stopped { cause: Some(StopCause::SuspendedByRequest) });
+        assert_eq!(stopped(Some("system")), Observation::Stopped { cause: Some(StopCause::PausedByProvider) });
+        let gone = |reason, by| {
+            let mut state = kit::observe(STATES, "terminated");
+            cause(&mut state, reason, by);
+            state
+        };
+        assert_eq!(gone(Some("lifetime_expired"), Some("system")), Observation::Gone { cause: Some(GoneCause::LifetimeCapReached) });
+        assert_eq!(gone(None, Some("user")), Observation::Gone { cause: Some(GoneCause::DestroyedByRequest) });
+        assert_eq!(gone(None, Some("system")), Observation::Gone { cause: Some(GoneCause::DestroyedAtProvider) });
     }
 
     // A label Sail's external_id cannot hold is refused, never cut.
