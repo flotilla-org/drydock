@@ -89,9 +89,11 @@ pub(crate) use other::Sampler;
 mod other {
     use super::Activity;
     /// Processes are not observed here: the report says so.
-    #[derive(Default)]
     pub(crate) struct Sampler;
     impl Sampler {
+        pub(crate) fn new() -> Self {
+            Self
+        }
         pub(crate) fn sample(&mut self) -> Activity {
             super::unsampled()
         }
@@ -132,19 +134,19 @@ mod linux {
         previous: Option<(u64, u64)>,
         seen: HashMap<(u32, u64), Seen>,
     }
-    impl Default for Sampler {
-        fn default() -> Self {
+    impl Sampler {
+        pub(crate) fn new() -> Self {
             Self { ticks: rustix::param::clock_ticks_per_second().max(1), boot_ms: None, previous: None, seen: HashMap::new() }
         }
-    }
-    impl Sampler {
         fn ms(&self, ticks: u64) -> u64 {
             ticks.saturating_mul(1000) / self.ticks
         }
         pub(crate) fn sample(&mut self) -> Activity {
-            let boot_ms = *self.boot_ms.get_or_insert_with(|| boot_time_ms().unwrap_or(0));
             let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
             let now_ticks = uptime_ticks(self.ticks);
+            // Without `/proc/stat`, the boot time is now less the time since boot.
+            let since_boot = self.ms(now_ticks);
+            let boot_ms = *self.boot_ms.get_or_insert_with(|| boot_time_ms().unwrap_or_else(|| now_ms.saturating_sub(since_boot)));
             let procs = processes();
             let base = base(&procs);
             // Each process's root, walking up until the parent is a base process.

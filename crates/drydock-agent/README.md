@@ -588,6 +588,10 @@ tree used since the sample before (`window_ms`), absent where its CPU then is
 unknown: in the first sample, and for a tree that was part of another one
 then. `last_active_at_ms` is the latest sample in which it was above zero.
 
+Roots' command lines can carry secrets passed as arguments; like everything
+else on the control socket, they reach only drydock, the socket's one trusted
+client.
+
 Only Linux is observed, from `/proc`. Elsewhere `observed` is false and the
 other fields are empty, so an empty `trees` there says nothing about what
 runs.

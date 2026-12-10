@@ -800,20 +800,28 @@ async fn signal(State(s): State<Arc<Shared>>, Path(id): Path<String>, Json(reque
 
 /// Takes a sample at once, then one each period, for as long as the agent serves.
 async fn sample_activity(s: Arc<Shared>) {
-    let mut sampler = crate::activity::Sampler::default();
+    let mut sampler = crate::activity::Sampler::new();
     let mut ticks = tokio::time::interval(s.activity_period);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        let Ok((back, sample)) = tokio::task::spawn_blocking(move || {
+        let sample = match tokio::task::spawn_blocking(move || {
             let sample = sampler.sample();
             (sampler, sample)
         })
         .await
-        else {
-            return;
+        {
+            Ok((back, sample)) => {
+                sampler = back;
+                sample
+            }
+            // The next sample starts afresh, as the agent's first does.
+            Err(error) => {
+                tracing::warn!(%error, "process activity sample failed");
+                sampler = crate::activity::Sampler::new();
+                continue;
+            }
         };
-        sampler = back;
         *s.activity.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sample;
     }
 }
@@ -828,7 +836,10 @@ async fn activity(State(s): State<Arc<Shared>>) -> Json<crate::Activity> {
     let services: BTreeMap<u32, String> = s
         .services
         .list()
-        .unwrap_or_default()
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "activity names no services: their records are unreadable");
+            Vec::new()
+        })
         .into_iter()
         .filter(|service| service.state == ServiceState::Running)
         .map(|service| (service.pid, service.name))
