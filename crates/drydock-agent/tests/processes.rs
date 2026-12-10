@@ -190,20 +190,24 @@ async fn a_process_has_its_users_login_identity() {
     assert_eq!(String::from_utf8(stdout).unwrap(), expected);
 }
 
-/// The name and home in `uid`'s passwd entry, as `getent` reads it through
-/// the system's lookup; `None` where it has none (getent's exit status 2).
+/// The name and home in `uid`'s passwd entry, read through the C library's own
+/// lookup (as the shell's tilde and `id` do, on every platform); `None` where
+/// it has none.
 fn passwd(uid: u32) -> Option<(String, String)> {
-    let out = std::process::Command::new("getent").arg("passwd").arg(uid.to_string()).output().unwrap();
-    match out.status.code() {
-        Some(0) => {
-            let line = String::from_utf8(out.stdout).unwrap();
-            // name:password:uid:gid:gecos:home:shell
-            let fields: Vec<&str> = line.trim_end().split(':').collect();
-            Some((fields[0].to_string(), fields[5].to_string()))
-        }
-        Some(2) => None,
-        _ => panic!("getent passwd {uid}: {}", String::from_utf8_lossy(&out.stderr)),
+    use std::ffi::CStr;
+    let mut buffer = vec![0 as libc::c_char; 16384];
+    // SAFETY: all-zero is a valid passwd for the call to fill.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call; the strings read below
+    // point into `buffer`, which outlives them.
+    let code = unsafe { libc::getpwuid_r(uid, &mut entry, buffer.as_mut_ptr(), buffer.len(), &mut found) };
+    assert!(code == 0 || found.is_null(), "getpwuid_r({uid}) failed: {code}");
+    if found.is_null() {
+        return None;
     }
+    let text = |pointer: *const libc::c_char| unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
+    Some((text(entry.pw_name), text(entry.pw_dir)))
 }
 
 // A process started for a caller holds no CAP_NET_ADMIN, though it runs as
