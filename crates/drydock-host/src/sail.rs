@@ -426,11 +426,10 @@ impl Sail {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(self.settings.build_seconds);
         let spec =
             builder::ImageSpec { oci: Some(builder::OciImage { r#ref: reference }), architecture: builder::architecture(architecture) };
-        // Sail's last word on the build, by `image.v1.ImageBuildStatus`: its
-        // only other values are unspecified (0) and building (2).
-        let late = |status: i32| ProtocolError::Unavailable {
+        // Sail's last word on the build.
+        let late = |last: String| ProtocolError::Unavailable {
             reason: format!(
-                "{SAIL} had not built the image within build_seconds ({}s); its build status was {status}",
+                "{SAIL} had not built the image within build_seconds ({}s); its last answer was {last}",
                 self.settings.build_seconds
             ),
             retry_after: None,
@@ -442,7 +441,7 @@ impl Sail {
         loop {
             if !pause.is_zero() {
                 if tokio::time::Instant::now() + pause >= deadline {
-                    return Err(late(builder::FAILED));
+                    return Err(late("a retryable failure".into()));
                 }
                 tokio::time::sleep(pause).await;
             }
@@ -467,7 +466,7 @@ impl Sail {
                     let sent = builder::call::<_, builder::Withdrawn>(&self.builder, "WithdrawImageBuild", key, withdraw);
                     // Sent once: a repeat would count as a second submission leaving.
                     let _ = tokio::time::timeout(Duration::from_secs(5), sent).await;
-                    return Err(late(build.status));
+                    return Err(late(builder::status(build.status)));
                 }
                 tokio::time::sleep(nap).await;
                 let status = builder::StatusRequest { image_id: build.image_id.clone(), build_id: submitted.build_id.clone() };
@@ -901,6 +900,16 @@ mod builder {
     pub const QUEUED: i32 = 1;
     pub const READY: i32 = 3;
     pub const FAILED: i32 = 4;
+    /// A status as Sail's proto names it.
+    pub fn status(status: i32) -> String {
+        match status {
+            QUEUED => "queued".into(),
+            2 => "building".into(),
+            READY => "ready".into(),
+            FAILED => "failed".into(),
+            other => format!("status {other}, which Sail's proto does not name"),
+        }
+    }
     /// `image.v1.ImageArchitecture`.
     pub fn architecture(name: &str) -> i32 {
         match name {
