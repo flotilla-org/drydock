@@ -184,6 +184,11 @@ struct Settings {
     exec_seconds: u64,
     /// How long one file upload may take.
     upload_seconds: u64,
+    /// Sail's image builder, which its SDKs call over gRPC.
+    builder_url: String,
+    /// How long prepare waits for Sail to build an image it has not built:
+    /// queueing included, under drydockd's 600 s for a prepare.
+    build_seconds: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -196,6 +201,8 @@ impl Default for Settings {
             create_seconds: 600,
             exec_seconds: 60,
             upload_seconds: 300,
+            builder_url: "https://sailbox-imagebuilder-dispatcher.sailresearch.com".into(),
+            build_seconds: 540,
         }
     }
 }
@@ -211,8 +218,10 @@ impl Module for SailModule {
     async fn configure(&self, name: &str, config: &ProviderConfiguration, http: Arc<dyn HttpClient>) -> Result<Arc<dyn Provider>> {
         let settings: Settings =
             serde_json::from_value(json!(config.settings)).map_err(|e| refused(format!("invalid Sail settings: {e}")))?;
-        if [settings.poll_seconds, settings.create_seconds, settings.exec_seconds, settings.upload_seconds].contains(&0) {
-            return Err(refused("Sail's poll, create, exec and upload settings must be positive"));
+        if [settings.poll_seconds, settings.create_seconds, settings.exec_seconds, settings.upload_seconds, settings.build_seconds]
+            .contains(&0)
+        {
+            return Err(refused("Sail's poll, create, exec, upload and build settings must be positive"));
         }
         let app = settings.app.clone().unwrap_or_else(|| format!("drydock-{name}"));
         if app.trim().is_empty() {
@@ -220,7 +229,22 @@ impl Module for SailModule {
         }
         let api = Api::new(SAIL, &settings.api_url, Auth::Bearer, http.clone())?.classify(classify);
         let apps = Api::new(SAIL, &settings.apps_url, Auth::Bearer, http)?.classify(classify);
-        Ok(Arc::new(Sail { name: name.to_owned(), ownership: config.ownership, app, settings, api, apps, dialer: self.dialer.clone() }))
+        let invalid = |e: tonic::transport::Error| refused(format!("invalid Sail builder_url: {e}"));
+        let builder = tonic::transport::Endpoint::from_shared(settings.builder_url.clone())
+            .map_err(invalid)?
+            .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
+            .map_err(invalid)?
+            .connect_lazy();
+        Ok(Arc::new(Sail {
+            name: name.to_owned(),
+            ownership: config.ownership,
+            app,
+            settings,
+            api,
+            apps,
+            builder,
+            dialer: self.dialer.clone(),
+        }))
     }
 }
 
@@ -232,6 +256,8 @@ pub struct Sail {
     settings: Settings,
     api: Api,
     apps: Api,
+    /// Sail's image builder, connected on first use.
+    builder: tonic::transport::Channel,
     dialer: Arc<dyn WebSocketDialer>,
 }
 
@@ -246,10 +272,11 @@ fn classify(f: &Failure) -> ProtocolError {
     };
     let reason = f.reason(&explanation);
     match f.status {
-        // A create's conflict is the image: Sail's HTTP API boots a registry
-        // image only once a Sail SDK has built that same image block.
+        // A create's conflict is the image: the module sends none of Sail's
+        // other causes (a private Sailbox, a TCP port, an idempotency key, a
+        // saved policy), and Sail boots only an image it has built.
         409 if f.operation.ends_with("/sailboxes") => ProtocolError::Refused {
-            reason: format!("{reason} (Sail creates a Sailbox over HTTPS only from an image a Sail SDK has already built)"),
+            reason: format!("{reason} (Sail boots only an image it has built; preparing the image again builds it)"),
         },
         // The Sailbox cannot do this at all.
         501 => ProtocolError::Refused { reason },
@@ -379,6 +406,60 @@ impl Sail {
         }
         self.api.url(&[&["sailboxes", id][..], rest].concat())
     }
+    /// Sail's build of an image block, as its SDKs make it before a create
+    /// (`Image.build`): submit, then poll the build until it is ready, every
+    /// second while it runs and every ten while it is queued. Sail answers at
+    /// once for an image it has built: builds are cached by content for the
+    /// organization. A retryable failure is submitted again; a wait that runs
+    /// out withdraws the submission, which cancels a build no one else awaits.
+    async fn build(&self, reference: String, architecture: &str, c: &Credentials) -> Result<()> {
+        let key = c.token().ok_or_else(|| ProtocolError::CredentialRejected { reason: format!("{SAIL} API key not delivered") })?;
+        let key = key.expose();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(self.settings.build_seconds);
+        let spec =
+            builder::ImageSpec { oci: Some(builder::OciImage { r#ref: reference }), architecture: builder::architecture(architecture) };
+        let late = || ProtocolError::Unavailable {
+            reason: format!("{SAIL} had not built the image within build_seconds ({}s)", self.settings.build_seconds),
+            retry_after: None,
+            provider_error: None,
+        };
+        let mut resubmit = false;
+        loop {
+            if std::mem::replace(&mut resubmit, true) {
+                // A retryable failure: Sail's SDKs submit it again after a pause.
+                if tokio::time::Instant::now() + Duration::from_secs(1) >= deadline {
+                    return Err(late());
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64().max(1.0);
+            let request = builder::BuildImageRequest { image: Some(spec.clone()), timeout_seconds: Some(left) };
+            let submitted: builder::Build = builder::call(&self.builder, "BuildImage", key, request).await?;
+            let mut build = submitted.clone();
+            loop {
+                match build.status {
+                    builder::READY => return Ok(()),
+                    builder::FAILED if build.retryable => break,
+                    builder::FAILED => {
+                        let message = if build.error_message.is_empty() { "the build failed" } else { &build.error_message };
+                        return Err(refused(format!("{SAIL} could not build the image: {}", cut(message, EXPLANATION_CHARS))));
+                    }
+                    _ => {}
+                }
+                let nap = Duration::from_secs(if build.status == builder::QUEUED { 10 } else { 1 });
+                if tokio::time::Instant::now() + nap >= deadline {
+                    let withdraw = builder::WithdrawRequest { build_id: submitted.build_id.clone(), submissions: 1 };
+                    let sent = builder::call::<_, builder::Withdrawn>(&self.builder, "WithdrawImageBuild", key, withdraw);
+                    // Sent once: a repeat would count as a second submission leaving.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), sent).await;
+                    return Err(late());
+                }
+                tokio::time::sleep(nap).await;
+                let status = builder::StatusRequest { image_id: build.image_id.clone(), build_id: submitted.build_id.clone() };
+                build = builder::call(&self.builder, "GetImageBuildStatus", key, status).await?;
+            }
+        }
+    }
     /// A lifecycle call that answers once Sail has recorded the change.
     fn change_url(&self, id: &str, change: &str) -> Result<reqwest::Url> {
         let mut url = self.sailbox_url(id, &[change])?;
@@ -441,6 +522,31 @@ fn cause(state: &mut Observation, reason: Option<&str>, initiated_by: Option<&st
     }
 }
 
+/// A reference as Sail's HTTP API takes it, registry and all. Sail expands a
+/// short one as its SDKs do (`docker_normalized_ref` in sail-rs 0.24.0), the
+/// way `docker pull` does: Docker Hub is `docker.io`, its legacy
+/// `index.docker.io` folds into it, and a name with no namespace is under
+/// `library`. Spelt the same, a create's image block and the SDK's build of
+/// that image are the same image.
+fn oci_ref(reference: &str) -> String {
+    let reference = reference.trim();
+    let (first, rest) = match reference.split_once('/') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (reference, None),
+    };
+    let host = first.contains(['.', ':']) || first == "localhost" || first.chars().any(|c| c.is_ascii_uppercase());
+    let (registry, repository) = match rest {
+        Some(rest) if host => (first, rest),
+        _ => ("docker.io", reference),
+    };
+    let registry = if registry == "index.docker.io" { "docker.io" } else { registry };
+    if registry == "docker.io" && !repository.contains('/') {
+        format!("{registry}/library/{repository}")
+    } else {
+        format!("{registry}/{repository}")
+    }
+}
+
 /// The label as Sail's `external_id`: at most 256 printable characters.
 fn external_id(label: &str) -> Result<&str> {
     if label.chars().count() <= EXTERNAL_ID_CHARS && label.chars().all(|c| !c.is_control()) {
@@ -463,9 +569,9 @@ impl Provider for Sail {
             // A create with a label a live Sailbox in the app holds returns it.
             exclusive_label: true,
             platforms: platforms(),
-            // Sail boots a registry image by digest, once a Sail SDK has built
-            // it: its HTTP API builds nothing. A private image's login is
-            // part of that build, so drydock sends none.
+            // Sail pulls a registry image by digest when prepare has it built
+            // (see `build`), and boots it. A private image's login goes with
+            // that build, and drydock sends none.
             image_routes: vec![ImageRoute::RegistryPull {
                 auth: RegistryAuthKind::Anonymous,
                 registration: CredentialRegistration::NotRequired,
@@ -486,15 +592,18 @@ impl Provider for Sail {
     fn operations(&self) -> Operations<'_> {
         Operations { exec: Some(self), files: Some(self), suspend_resume: Some(self), ..Operations::default() }
     }
-    /// Nothing is made at Sail: its HTTP API builds no image, and a Sailbox
-    /// boots the image by its digest.
-    async fn prepare(&self, r: PrepareRequest, _: &Credentials) -> Result<Prepared> {
+    /// Sail builds the image, as its SDKs have it build one ahead of a
+    /// create: a create boots only an image Sail has built. The build stays on
+    /// the account (Sail has no call that deletes one), and a later prepare of
+    /// the image finds it built.
+    async fn prepare(&self, r: PrepareRequest, c: &Credentials) -> Result<Prepared> {
         let requested = prepare_platform(&r)?;
         let platform = platforms().into_iter().find(|p| *p == requested).unwrap_or_else(|| platforms().remove(0));
         let (_, platform) = check_prepare(SAIL, &r, &[ImageRouteKind::RegistryPull], &platform)?;
         if r.image_pull.is_some() {
-            return Err(refused("Sail takes a private image's login only when a Sail SDK builds the image, which drydock does not"));
+            return Err(refused("Sail takes a private image's login with each build, and drydock sends it none"));
         }
+        self.build(oci_ref(&r.image_digest), architecture(&platform)?, c).await?;
         Ok(Prepared {
             provider: self.name.clone(),
             id: r.image_digest.clone(),
@@ -517,7 +626,7 @@ impl Provider for Sail {
             "name": label.chars().take(NAME_CHARS).collect::<String>(),
             "app_id": &*app.id,
             "external_id": label,
-            "image": {"oci": {"ref": r.prepared.image_digest}, "architecture": architecture(&r.prepared.platform)?},
+            "image": {"oci": {"ref": oci_ref(&r.prepared.image_digest)}, "architecture": architecture(&r.prepared.platform)?},
             "auto_sleep": {"automatic": self.settings.auto_sleep},
         });
         body.as_object_mut().expect("an object").extend(limits.as_object().expect("an object").clone());
@@ -528,10 +637,18 @@ impl Provider for Sail {
         let url = self.api.url(&["sailboxes"])?;
         let row: Sailbox =
             self.api.call_within(Method::POST, url, Body::json(&body)?, c, deadline).await.map_err(ProvisionFailure::creating)?;
-        let created = row.created.unwrap_or(true);
+        if row.created == Some(false) {
+            // The Sailbox that holds the label, as Sail answers its create: a
+            // row without its sizes, platform or policy. Its own row has them.
+            let row = self.inspect(&row.sailbox_id, c).await.map_err(|error| ProvisionFailure {
+                error,
+                left: Left::Made { provider: self.name.clone(), id: row.sailbox_id.to_string() },
+            })?;
+            return Ok(Provisioned::new(false, row));
+        }
         // The answer names neither the app nor the label: they are what was asked.
         let row = Sailbox { app_name: Some(self.app.clone()), external_id: Some(label.to_owned()), ..row };
-        Ok(Provisioned::new(created, self.environment(row)?))
+        Ok(Provisioned::new(true, self.environment(row)?))
     }
     /// Every Sailbox in the organization that is not yet terminated, every
     /// page: drydockd applies ownership to the tags.
@@ -699,6 +816,126 @@ impl GuestFiles for Sail {
     }
 }
 
+/// Sail's image builder, which its SDKs and CLI call: gRPC on its own host,
+/// under the same key. Sail's HTTP API has no build call. The messages are
+/// the parts of Sail's published proto the module sends and reads, with
+/// Sail's field numbers: sail-rs 0.24.0 (Apache-2.0),
+/// `proto/imagebuilder/v1/imagebuilder.proto` and `proto/image/v1/image.proto`.
+mod builder {
+    use super::{EXPLANATION_CHARS, SAIL, cut, refused};
+    use drydock_protocol::ProtocolError;
+    use tonic::{Code, Status, codegen::http::uri::PathAndQuery, metadata::MetadataValue, transport::Channel};
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct OciImage {
+        #[prost(string, tag = "1")]
+        pub r#ref: String,
+    }
+    /// `image.v1.ImageSpec`: an OCI source (one arm of the `source` oneof) and
+    /// an architecture, the same block a create sends.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct ImageSpec {
+        #[prost(message, optional, tag = "8")]
+        pub oci: Option<OciImage>,
+        #[prost(int32, tag = "4")]
+        pub architecture: i32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct BuildImageRequest {
+        #[prost(message, optional, tag = "1")]
+        pub image: Option<ImageSpec>,
+        /// How long the build may run once it starts; queueing does not count.
+        #[prost(double, optional, tag = "4")]
+        pub timeout_seconds: Option<f64>,
+    }
+    /// `BuildImageResponse` and `GetImageBuildStatusResponse` share these fields.
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Build {
+        #[prost(string, tag = "1")]
+        pub image_id: String,
+        #[prost(int32, tag = "2")]
+        pub status: i32,
+        #[prost(string, tag = "3")]
+        pub error_message: String,
+        #[prost(bool, tag = "5")]
+        pub retryable: bool,
+        /// Set by `BuildImage` only.
+        #[prost(string, tag = "9")]
+        pub build_id: String,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct StatusRequest {
+        #[prost(string, tag = "1")]
+        pub image_id: String,
+        #[prost(string, tag = "2")]
+        pub build_id: String,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct WithdrawRequest {
+        #[prost(string, tag = "1")]
+        pub build_id: String,
+        #[prost(uint32, tag = "2")]
+        pub submissions: u32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct Withdrawn {}
+
+    /// `image.v1.ImageBuildStatus`.
+    pub const QUEUED: i32 = 1;
+    pub const READY: i32 = 3;
+    pub const FAILED: i32 = 4;
+    /// `image.v1.ImageArchitecture`.
+    pub fn architecture(name: &str) -> i32 {
+        match name {
+            "IMAGE_ARCHITECTURE_AMD64" => 1,
+            "IMAGE_ARCHITECTURE_ARM64" => 2,
+            _ => 0,
+        }
+    }
+
+    const SERVICE: &str = "/imagebuilder.v1.ImageBuilderService/";
+
+    /// One unary call, authorized with the key.
+    pub async fn call<Q, A>(channel: &Channel, method: &'static str, key: &str, message: Q) -> Result<A, ProtocolError>
+    where
+        Q: prost::Message + Send + Sync + 'static,
+        A: prost::Message + Default + Send + Sync + 'static,
+    {
+        let operation = format!("imagebuilder {method}");
+        let bearer: MetadataValue<_> =
+            format!("Bearer {key}").parse().map_err(|_| refused("the Sail API key is not a valid gRPC header value"))?;
+        let mut request = tonic::Request::new(message);
+        request.metadata_mut().insert("authorization", bearer);
+        let mut grpc = tonic::client::Grpc::new(channel.clone());
+        grpc.ready().await.map_err(|e| ProtocolError::Unavailable {
+            reason: format!("{SAIL} {operation} transport failed"),
+            retry_after: None,
+            provider_error: Some(e.to_string()),
+        })?;
+        let path = PathAndQuery::try_from(format!("{SERVICE}{method}")).expect("a static path");
+        let codec = tonic_prost::ProstCodec::<Q, A>::default();
+        match grpc.unary(request, path, codec).await {
+            Ok(answer) => Ok(answer.into_inner()),
+            Err(status) => Err(failure(&operation, &status)),
+        }
+    }
+
+    /// A gRPC status by drydock's table, as HTTP statuses are read.
+    pub fn failure(operation: &str, status: &Status) -> ProtocolError {
+        let reason = format!("{SAIL} {operation} gRPC {:?}: {}", status.code(), cut(status.message(), EXPLANATION_CHARS));
+        match status.code() {
+            Code::Unauthenticated => ProtocolError::CredentialRejected { reason },
+            Code::PermissionDenied => refused(format!("permission denied; {reason}")),
+            Code::NotFound => ProtocolError::not_found(reason),
+            Code::ResourceExhausted => ProtocolError::RateLimited { reason, retry_after: None },
+            Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange | Code::AlreadyExists | Code::Unimplemented => {
+                refused(reason)
+            }
+            _ => ProtocolError::Unavailable { reason, retry_after: None, provider_error: None },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,6 +979,21 @@ mod tests {
         assert!(policy(&EgressRequest::DenyAll { direct: vec![v6] }).is_err());
         assert!(limited(&json!({"allowlist": []})) && limited(&json!({"no_network": true})));
         assert!(!limited(&json!({})) && !limited(&json!({"blocked": ["x.com"]})));
+    }
+
+    // References reach Sail spelt as its SDKs spell them before a build.
+    #[test]
+    fn references_are_qualified_as_sails_sdks_qualify_them() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        for (given, sent) in [
+            (format!("debian@{digest}"), format!("docker.io/library/debian@{digest}")),
+            (format!("acme/tool@{digest}"), format!("docker.io/acme/tool@{digest}")),
+            (format!("index.docker.io/library/debian@{digest}"), format!("docker.io/library/debian@{digest}")),
+            (format!("public.ecr.aws/docker/library/debian@{digest}"), format!("public.ecr.aws/docker/library/debian@{digest}")),
+            (format!("localhost:5000/tool@{digest}"), format!("localhost:5000/tool@{digest}")),
+        ] {
+            assert_eq!(oci_ref(&given), sent);
+        }
     }
 
     // A label Sail's external_id cannot hold is refused, never cut.
