@@ -86,12 +86,15 @@ async fn a_service_names_its_tree_and_a_detached_process_is_a_tree_of_its_own() 
 #[tokio::test]
 async fn a_root_named_with_parentheses_is_a_tree() {
     let h = sampling().await;
+    // A script, whose process the kernel names after its file: a copied
+    // binary may be a multi-call one that only runs under its own name.
     let program = h.vessel().join("nap) (1");
-    std::fs::copy("/bin/sleep", &program).unwrap();
+    std::fs::write(&program, "#!/bin/sh\nsleep 60\n").unwrap();
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let program = program.to_str().unwrap().to_owned();
-    let napping = h.client.spawn(Exec::new(&program, ["60"])).await.unwrap();
+    let napping = h.client.spawn(Exec::new(&program, Vec::<String>::new())).await.unwrap();
     let activity = sample_with(&h, 0, |a| tree(a, |t| t.pid == napping.pid()).is_some()).await;
     let napper = tree(&activity, |t| t.pid == napping.pid()).unwrap();
-    assert_eq!((napper.process.as_deref(), &napper.argv[..]), (Some(napping.id()), &[program, "60".into()][..]));
+    assert_eq!((napper.process.as_deref(), &napper.argv[..]), (Some(napping.id()), &["/bin/sh".to_owned(), program][..]));
     napping.remove().await.unwrap();
 }
