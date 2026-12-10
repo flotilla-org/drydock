@@ -234,6 +234,10 @@ impl Module for SailModule {
             .map_err(invalid)?
             .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
             .map_err(invalid)?
+            // Each call is bounded, so a hung one cannot outlast build_seconds
+            // by more than this and the withdraw still runs.
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
             .connect_lazy();
         Ok(Arc::new(Sail {
             name: name.to_owned(),
@@ -432,15 +436,17 @@ impl Sail {
             retry_after: None,
             provider_error: None,
         };
-        let mut resubmit = false;
+        // Zero before the first submission; then the pause before submitting
+        // a retryable failure again, doubled each time up to 30 s.
+        let mut pause = Duration::ZERO;
         loop {
-            if std::mem::replace(&mut resubmit, true) {
-                // A retryable failure: Sail's SDKs submit it again after a pause.
-                if tokio::time::Instant::now() + Duration::from_secs(1) >= deadline {
+            if !pause.is_zero() {
+                if tokio::time::Instant::now() + pause >= deadline {
                     return Err(late(builder::FAILED));
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(pause).await;
             }
+            pause = (pause * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
             let left = deadline.saturating_duration_since(tokio::time::Instant::now()).as_secs_f64().max(1.0);
             let request = builder::BuildImageRequest { image: Some(spec.clone()), timeout_seconds: Some(left) };
             let submitted: builder::Build = builder::call(&self.builder, "BuildImage", key, request).await?;
@@ -1003,6 +1009,8 @@ mod tests {
             (format!("public.ecr.aws/docker/library/debian@{digest}"), format!("public.ecr.aws/docker/library/debian@{digest}")),
             (format!("localhost:5000/tool@{digest}"), format!("localhost:5000/tool@{digest}")),
             (format!("debian:12@{digest}"), format!("docker.io/library/debian:12@{digest}")),
+            (format!("host:5000/a/b@{digest}"), format!("host:5000/a/b@{digest}")),
+            ("debian:12".to_owned(), "docker.io/library/debian:12".to_owned()),
             (format!("Registry/tool@{digest}"), format!("Registry/tool@{digest}")),
         ] {
             assert_eq!(oci_ref(&given), sent);
