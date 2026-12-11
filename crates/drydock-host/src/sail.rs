@@ -856,14 +856,22 @@ async fn wait_to_check(deadline: tokio::time::Instant) -> bool {
     true
 }
 
-/// The image specs Sail has refused to build, with its reasons, for the
-/// instance's life. Each submission of a spec Sail refuses leaves one more
-/// failed build on the account, which Sail cannot delete, and Sail has no call
-/// that finds a spec's build without submitting it; so a later prepare of a
-/// refused spec gets the kept refusal and submits nothing. A retryable failure
-/// is not a refusal. Configuring the instance again starts with none.
+/// How long a kept refusal stands: after it, a prepare of the spec submits it
+/// again, so a spec Sail has since learnt to build is not refused until
+/// drydockd restarts. Each spec costs at most one failed build an hour.
+const REFUSAL_LIFETIME: Duration = Duration::from_secs(3600);
+
+/// The image specs Sail has refused to build, with its reasons, each for
+/// [`REFUSAL_LIFETIME`]. Each submission of a spec Sail refuses leaves one
+/// more failed build on the account, which Sail cannot delete, and Sail has no
+/// call that finds a spec's build without submitting it; so a later prepare of
+/// a refused spec gets the kept refusal and submits nothing. A retryable
+/// failure is not a refusal. Configuring the instance again starts with none.
+/// Two prepares of a spec at once both submit it, as neither has Sail's answer
+/// yet: Sail joins a submission to a build in flight, so they mostly leave one
+/// failed build, and at worst two.
 #[derive(Default)]
-struct Refusals(std::sync::Mutex<BTreeMap<(String, i32), String>>);
+struct Refusals(std::sync::Mutex<BTreeMap<(String, i32), (String, tokio::time::Instant)>>);
 impl Refusals {
     fn key(spec: &builder::ImageSpec) -> (String, i32) {
         (spec.oci.as_ref().map(|o| o.r#ref.clone()).unwrap_or_default(), spec.architecture)
@@ -874,15 +882,18 @@ impl Refusals {
     /// The kept refusal of the spec, if Sail has refused it.
     fn check(&self, spec: &builder::ImageSpec) -> Result<()> {
         match self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&Self::key(spec)) {
-            Some(message) => Err(Self::refusal(message)),
-            None => Ok(()),
+            Some((message, kept)) if kept.elapsed() < REFUSAL_LIFETIME => Err(Self::refusal(message)),
+            _ => Ok(()),
         }
     }
-    /// Keeps Sail's refusal of the spec, and answers it.
+    /// Keeps Sail's refusal of the spec, drops refusals that no longer
+    /// stand, and answers it.
     fn keep(&self, spec: &builder::ImageSpec, message: &str) -> ProtocolError {
         let message = if message.is_empty() { "the build failed".to_owned() } else { cut(message, EXPLANATION_CHARS) };
         let refusal = Self::refusal(&message);
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(Self::key(spec), message);
+        let mut kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|_, (_, at)| at.elapsed() < REFUSAL_LIFETIME);
+        kept.insert(Self::key(spec), (message, tokio::time::Instant::now()));
         refusal
     }
 }
@@ -1141,9 +1152,10 @@ mod tests {
     }
 
     // A spec Sail refused is refused again from the kept answer, so prepare
-    // submits nothing; the same reference for another architecture is not.
-    #[test]
-    fn refusals_are_kept_per_spec() {
+    // submits nothing, for an hour; the same reference for another
+    // architecture is not.
+    #[tokio::test(start_paused = true)]
+    async fn refusals_are_kept_per_spec() {
         let spec = |architecture| builder::ImageSpec {
             oci: Some(builder::OciImage { r#ref: "docker.io/library/busybox@sha256:00".into() }),
             architecture: builder::architecture(architecture),
@@ -1157,6 +1169,10 @@ mod tests {
         assert_eq!(again.to_string(), first.to_string());
         assert!(again.to_string().contains("missing /etc/os-release"));
         assert!(refusals.check(&spec("IMAGE_ARCHITECTURE_ARM64")).is_ok());
+        tokio::time::advance(REFUSAL_LIFETIME - Duration::from_secs(1)).await;
+        assert!(refusals.check(&amd64).is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(refusals.check(&amd64).is_ok());
     }
 
     // A label Sail's external_id cannot hold is refused, never cut.
