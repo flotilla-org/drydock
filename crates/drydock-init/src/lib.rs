@@ -304,13 +304,15 @@ mod tests {
     }
 
     // The command line is refused exactly when it and what Firecracker appends
-    // exceed 2048 bytes; an accepted one carries the configuration whole.
+    // exceed 2048 bytes; an accepted one carries the configuration whole. The
+    // configuration is built to a drawn length: one byte either side of the
+    // limit, the limit itself, or well clear of it.
     #[hegel::test]
     fn command_lines_are_held_to_firecrackers_limit(tc: hegel::TestCase) {
         let devices = tc.draw(gs::integers::<usize>().min_value(0).max_value(8));
-        let binds = tc.draw(gs::integers::<usize>().min_value(0).max_value(120));
-        let config = Config {
-            hostname: "vessel".into(),
+        let target = COMMAND_LINE_LIMIT.checked_add_signed(tc.draw(gs::sampled_from(vec![-300, -1, 0, 1, 300]))).unwrap();
+        let config = |binds: usize, hostname: usize| Config {
+            hostname: "h".repeat(hostname),
             vsock_port: 1024,
             upper: "/dev/vdb".into(),
             data: "/dev/vdc".into(),
@@ -319,7 +321,18 @@ mod tests {
             nofile: 1 << 20,
             capabilities: u64::MAX >> 23,
         };
-        let length = format!("{BOOT_PARAMETERS} init={INIT_PATH} {}", config.encode().unwrap()).len() + firecracker_appends(devices);
+        let length = |config: &Config| {
+            format!("{BOOT_PARAMETERS} init={INIT_PATH} {}", config.encode().unwrap()).len() + firecracker_appends(devices)
+        };
+        // Binds fill to within one bind of the target; the hostname, up to
+        // 64 bytes, makes up the rest.
+        let mut binds = 0;
+        while length(&config(binds + 1, 1)) <= target {
+            binds += 1;
+        }
+        let config = config(binds, target - length(&config(binds, 1)) + 1);
+        let length = length(&config);
+        assert_eq!(length, target);
         match config.command_line(devices) {
             Ok(line) => {
                 assert!(length <= COMMAND_LINE_LIMIT);
