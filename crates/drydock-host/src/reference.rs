@@ -19,8 +19,8 @@ impl Module for ReferenceModule {
     async fn configure(&self, name: &str, c: &ProviderConfiguration, _http: Arc<dyn HttpClient>) -> Result<Arc<dyn Provider>> {
         let settings: ReferenceSettings = serde_json::from_value(serde_json::to_value(&c.settings).expect("settings map"))
             .map_err(|_| refused("invalid reference settings"))?;
-        if let Some(fault) = settings.configure_fault.clone() {
-            return Err(fault);
+        if settings.unavailable_to_configure {
+            return Err(ProtocolError::unavailable("the reference vendor is down", None));
         }
         Ok(Arc::new(Reference { name: name.to_owned(), state: Mutex::new(Memory::default()), settings }))
     }
@@ -47,10 +47,11 @@ impl Module for CarriedReference {
 struct ReferenceSettings {
     #[serde(default)]
     fault: Option<ProtocolError>,
-    /// Fail being configured with this error: a host that answers with
-    /// something other than a provider's refusal.
+    /// Fail being configured as unavailable: a host that answers with
+    /// something other than a provider's refusal. (A reason given in settings
+    /// would come back masked, as drydockd masks every settings string.)
     #[serde(default)]
-    configure_fault: Option<ProtocolError>,
+    unavailable_to_configure: bool,
     #[serde(default)]
     fixture: bool,
     #[serde(default)]

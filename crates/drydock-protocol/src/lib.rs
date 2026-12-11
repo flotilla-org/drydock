@@ -201,8 +201,8 @@ pub enum Ownership {
 #[serde(default, deny_unknown_fields)]
 pub struct SemanticOptions {
     /// Provision and resume answer once drydockd observes the environment
-    /// running, and suspend once it observes it stopped. drydockd waits on
-    /// its own observation of the provider, which watches the environment
+    /// running, and suspend and pause once it observes it stopped. drydockd
+    /// waits on its own observation of the provider, which watches the environment
     /// closely until the vendor says it has settled. A provision whose
     /// wait fails has still made its environment, which `list` shows under
     /// the client's label.

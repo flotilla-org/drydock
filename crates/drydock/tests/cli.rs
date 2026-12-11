@@ -788,7 +788,7 @@ async fn a_hosts_configuration_failure_is_its_readiness() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, task) = reference(dir.path()).await;
     let config = Config::parse(&format!(
-        "[providers.failing]\nmodule = \"reference\"\ncredential = {{ env = \"PATH\" }}\nimage = \"image@sha256:{}\"\nsettings = {{ configure_fault = {{ kind = \"unavailable\", reason = \"the vendor is down\" }} }}\n",
+        "[providers.failing]\nmodule = \"reference\"\ncredential = {{ env = \"PATH\" }}\nimage = \"image@sha256:{}\"\nsettings = {{ unavailable_to_configure = true }}\n",
         "a".repeat(64)
     ))
     .unwrap();
@@ -804,12 +804,12 @@ async fn a_hosts_configuration_failure_is_its_readiness() {
     let mut readiness = None;
     for _ in 0..500 {
         readiness = daemon.providers().into_iter().find(|p| p.provider == "failing").map(|p| p.readiness);
-        if matches!(&readiness, Some(Readiness::Unknown { reason }) if reason.contains("the vendor is down")) {
+        if matches!(&readiness, Some(Readiness::Unknown { reason }) if reason.contains("the reference vendor is down")) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(matches!(&readiness, Some(Readiness::Unknown { reason }) if reason.contains("the vendor is down")), "{readiness:?}");
+    assert!(matches!(&readiness, Some(Readiness::Unknown { reason }) if reason.contains("the reference vendor is down")), "{readiness:?}");
     drop(daemon);
     task.abort();
 }
