@@ -209,17 +209,19 @@ async fn probe(instance: &Instance) -> bool {
             })
             .collect()
     };
-    let mut settled = false;
-    for (id, settles) in due {
-        let target = id.clone();
-        let read = instance.call_with_budget(Gate::Inspect, false, None, |p, c| async move { p.inspect(&target, &c).await });
-        settled |= match tokio::time::timeout(instance.request_timeout, read).await {
+    // Together, so one slow inspect holds the observer for one request
+    // timeout at most, however many environments are watched.
+    let probes = due.into_iter().map(|(id, settles)| async move {
+        let read = instance.call_with_budget(Gate::Inspect, false, None, |p, c| async move { p.inspect(&id, &c).await });
+        // Gone and unknown end a wait for any state, as `until` has it: the
+        // list records them, and the watch ends with them.
+        match tokio::time::timeout(instance.request_timeout, read).await {
             Ok(Ok(row)) => settles.by(&row.state) || matches!(row.state, Observation::Gone { .. } | Observation::Unknown { .. }),
             Ok(Err(ProtocolError::NotFound { .. })) => true,
             Ok(Err(_)) | Err(_) => false,
-        };
-    }
-    settled
+        }
+    });
+    futures::future::join_all(probes).await.into_iter().any(|settled| settled)
 }
 
 /// Apply one relay delivery, as the module reads it. A delivery the module
