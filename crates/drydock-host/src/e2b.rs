@@ -510,7 +510,13 @@ impl E2b {
         {
             return pause.clone();
         }
-        let Ok(detail) = self.sandbox(&row.id, c).await else { return unknown };
+        let detail = match self.sandbox(&row.id, c).await {
+            Ok(detail) => detail,
+            Err(error) => {
+                tracing::debug!(provider = %self.name, environment_id = %&*row.id, error = %error, "E2B pause detail read failed; its row says nothing kept");
+                return unknown;
+            }
+        };
         if detail.state.as_deref() != Some("paused") || detail.pause_mode.is_none() {
             return unknown;
         }
@@ -842,10 +848,9 @@ impl Provider for E2b {
         let rows = self.api.paged::<Sandbox>(url, &SANDBOX_PAGES, c).await?;
         let listed: BTreeSet<&str> = rows.iter().map(|v| &*v.id).collect();
         self.pauses.recover().retain(|id, _| listed.contains(id.as_str()));
-        let mut pauses = Vec::with_capacity(rows.len());
-        for chunk in rows.chunks(DETAIL_READS_AT_ONCE) {
-            pauses.extend(futures::future::join_all(chunk.iter().map(|v| self.listed_pause(v, c))).await);
-        }
+        use futures::StreamExt;
+        let reads: Vec<_> = rows.iter().map(|v| self.listed_pause(v, c)).collect();
+        let pauses: Vec<PauseRead> = futures::stream::iter(reads).buffered(DETAIL_READS_AT_ONCE).collect().await;
         rows.into_iter().zip(pauses).map(|(v, pause)| self.environment(v, Some(pause))).collect()
     }
     async fn inspect(&self, id: &str, c: &Credentials) -> Result<Environment> {
