@@ -271,6 +271,16 @@ fn valid_id(id: &str) -> bool {
 fn environment_id(label: &str) -> String {
     format!("fc-{}", &kit::digest(label)[..12])
 }
+/// Whether a Unix socket has a listener: false while its file is missing or
+/// nothing accepts on it (refused), as before Firecracker binds its API.
+/// Any other failure counts as bound, for the call through it to report.
+async fn api_bound(socket: &Path) -> bool {
+    match tokio::net::UnixStream::connect(socket).await {
+        Ok(_) => true,
+        Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused),
+    }
+}
+
 /// A VM whose state could not be read.
 fn unknown(provider: &str, id: &str, record: Record, error: ProtocolError) -> Environment {
     Environment {
@@ -410,6 +420,9 @@ impl Firecracker {
             Some(unit) => {
                 let vendor = format!("{}/{}", unit.active, unit.sub);
                 let state = match (unit.active.as_str(), unit.sub.as_str()) {
+                    // Firecracker binds its API socket a moment after the unit
+                    // starts: until then the VM is starting, not failing.
+                    ("active", "running") if !api_bound(&self.dir(id).join(API_SOCKET)).await => kit::starting(),
                     ("active", "running") => {
                         let api = self.api(id)?;
                         let c = Credentials::default();
@@ -590,10 +603,8 @@ impl Firecracker {
             .await
             .map_err(|e| format!("cannot run {}: {e}", self.settings.mke2fs.display()))?;
         let banner = String::from_utf8_lossy(&banner.stderr).into_owned() + &String::from_utf8_lossy(&banner.stdout);
-        match image::mke2fs_version(&banner) {
-            Some(version) if version >= image::MKE2FS_TARBALL => {}
-            found => return Err(format!("mke2fs 1.47.1 or later is needed for tarball input; found {found:?}")),
-        }
+        let work = self.cache.join("work");
+        image::mke2fs_ready(&banner, || image::mke2fs_probe(&self.settings.mke2fs, &work)).await?;
         let systemd = self.systemd().await.map_err(|e| e.to_string())?;
         let (_, cgroup) = systemd.identity().await.map_err(|e| e.to_string())?;
         let mounts = std::fs::read_to_string("/proc/self/mountinfo").map_err(|e| format!("cannot read mountinfo: {e}"))?;
@@ -960,5 +971,25 @@ impl SuspendResume for Firecracker {
             }
             _ => Err(refused(format!("{id} is neither paused nor suspended"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A VM is starting, not failing, until Firecracker's API socket accepts:
+    // no socket file yet, or a file nothing listens on, is unbound; a
+    // listening socket is bound.
+    #[tokio::test]
+    async fn an_api_socket_is_bound_only_once_it_listens() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join(API_SOCKET);
+        assert!(!api_bound(&socket).await, "no socket file");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        assert!(socket.exists());
+        assert!(!api_bound(&socket).await, "a socket file nothing listens on");
+        let _listener = tokio::net::UnixListener::bind(dir.path().join("live.sock")).unwrap();
+        assert!(api_bound(&dir.path().join("live.sock")).await, "a listening socket");
     }
 }

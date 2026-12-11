@@ -353,6 +353,40 @@ pub fn mke2fs_version(banner: &str) -> Option<(u32, u32, u32)> {
     Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
 }
 
+/// Whether an mke2fs, by its `-V` banner and a trial, can make a base: it is
+/// 1.47.1 or later, and `probe`, a populate from a small tar, succeeds. A
+/// build without libarchive passes the version and fails the trial. The
+/// trial runs only for a version that could pass; its failure is the reason.
+pub async fn mke2fs_ready<F, Fut>(banner: &str, probe: F) -> std::result::Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), String>>,
+{
+    match mke2fs_version(banner) {
+        Some(version) if version >= MKE2FS_TARBALL => {}
+        found => return Err(format!("mke2fs 1.47.1 or later is needed for tarball input; found {found:?}")),
+    }
+    probe().await.map_err(|error| format!("mke2fs cannot make a filesystem from a tar (it needs e2fsprogs built with libarchive): {error}"))
+}
+
+/// The trial [`mke2fs_ready`] runs: a one-file tar into a small image in
+/// `work`, the same call prepare makes. mke2fs's own words on failure.
+pub async fn mke2fs_probe(program: &Path, work: &Path) -> std::result::Result<(), String> {
+    let dir = tempfile::Builder::new().prefix("mke2fs-probe-").tempdir_in(work).map_err(|e| e.to_string())?;
+    let tar = dir.path().join("probe.tar");
+    let mut builder = tar::Builder::new(File::create(&tar).map_err(|e| e.to_string())?);
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(5);
+    builder.append_data(&mut header, "probe", &b"probe"[..]).map_err(|e| e.to_string())?;
+    builder.into_inner().and_then(|mut f| f.flush()).map_err(|e| e.to_string())?;
+    match mke2fs(program, &dir.path().join("probe.ext4"), 8 << 20, Some((&tar, 64))).await {
+        Ok(()) => Ok(()),
+        Err(ProtocolError::Internal { provider_error, .. }) => Err(provider_error),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// An ext4 filesystem in the file `image`, `bytes` long and sparse, holding
 /// `tar` when given. Its root is root's: mke2fs would otherwise give it to
 /// the user running it.
@@ -573,6 +607,34 @@ mod tests {
     // target, and owners kept; a hard link that would hold something other
     // than its target is refused. The paths nest and collide, so the drawn
     // layers replace, hide, re-add and link one another's entries.
+    // An mke2fs can make bases only when it is 1.47.1 or later and its trial
+    // populate from a tar succeeds; the trial runs only for such a version,
+    // and its failure, mke2fs's words with them, is the reason. Versions are
+    // drawn either side of 1.47.1.
+    #[hegel::test]
+    fn mke2fs_is_ready_only_when_its_tar_trial_succeeds(tc: hegel::TestCase) {
+        let version = (
+            tc.draw(gs::sampled_from(vec![1u32, 2])),
+            tc.draw(gs::sampled_from(vec![46u32, 47, 48])),
+            tc.draw(gs::sampled_from(vec![0u32, 1, 4])),
+        );
+        let banner = format!("mke2fs {}.{}.{} (20-May-2024)\n", version.0, version.1, version.2);
+        let trial: std::result::Result<(), String> =
+            if tc.draw(gs::booleans()) { Ok(()) } else { Err("you need to compile e2fsprogs without --without-libarchive".into()) };
+        let ran = std::cell::Cell::new(false);
+        let ready = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(mke2fs_ready(&banner, || {
+            ran.set(true);
+            std::future::ready(trial.clone())
+        }));
+        let recent = version >= MKE2FS_TARBALL;
+        assert_eq!(ran.get(), recent);
+        assert_eq!(ready.is_ok(), recent && trial.is_ok());
+        if let (true, Err(words)) = (recent, &trial) {
+            let reason = ready.unwrap_err();
+            assert!(reason.contains("libarchive") && reason.contains(words.as_str()), "{reason}");
+        }
+    }
+
     // 200 cases, not the profile's 12: a case shows a hiding rule only when
     // its layers happen to stack the right entries, and 200 take a tenth of
     // a second.
