@@ -19,6 +19,9 @@ impl Module for ReferenceModule {
     async fn configure(&self, name: &str, c: &ProviderConfiguration, _http: Arc<dyn HttpClient>) -> Result<Arc<dyn Provider>> {
         let settings: ReferenceSettings = serde_json::from_value(serde_json::to_value(&c.settings).expect("settings map"))
             .map_err(|_| refused("invalid reference settings"))?;
+        if let Some(fault) = settings.configure_fault.clone() {
+            return Err(fault);
+        }
         Ok(Arc::new(Reference { name: name.to_owned(), state: Mutex::new(Memory::default()), settings }))
     }
 }
@@ -44,6 +47,10 @@ impl Module for CarriedReference {
 struct ReferenceSettings {
     #[serde(default)]
     fault: Option<ProtocolError>,
+    /// Fail being configured with this error: a host that answers with
+    /// something other than a provider's refusal.
+    #[serde(default)]
+    configure_fault: Option<ProtocolError>,
     #[serde(default)]
     fixture: bool,
     #[serde(default)]
