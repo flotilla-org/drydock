@@ -29,7 +29,8 @@ pub const COMMAND_LINE_LIMIT: usize = 2048;
 /// `virtio_mmio.device=<size>K@0x<address>:<irq>` per virtio device. Measured
 /// with v1.18.0 on 2026-12-11 (drydock#414): 200 bytes for 5 devices, 35 a
 /// device and 36 from the sixth on. Each device is reserved 40 bytes, the
-/// longest measured plus 4 for a longer address or interrupt.
+/// longest measured plus 4 for a longer address or interrupt. Measure again
+/// when the Firecracker drydock is tested with changes.
 pub fn firecracker_appends(devices: usize) -> usize {
     " root=/dev/vda ro".len() + " pci=off".len() + 40 * devices
 }
