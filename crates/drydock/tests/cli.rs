@@ -809,10 +809,7 @@ async fn a_hosts_configuration_failure_is_its_readiness() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        matches!(&readiness, Some(Readiness::Unknown { reason }) if reason.contains("the vendor is down")),
-        "{readiness:?}"
-    );
+    assert!(matches!(&readiness, Some(Readiness::Unknown { reason }) if reason.contains("the vendor is down")), "{readiness:?}");
     drop(daemon);
     task.abort();
 }
