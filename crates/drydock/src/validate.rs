@@ -3,8 +3,8 @@
 //! the host that would load its module, as drydockd would configure it, so
 //! the module checks its settings. No credential is delivered and no daemon
 //! starts. A managed host is started for the check and stopped after it; on
-//! an external host each provider is configured under a name of its own and
-//! removed again.
+//! an external host each provider is added by merge patch under a name of its
+//! own and removed again, so the host's live providers are untouched.
 use crate::{
     api::{ConfigUpdate, ProviderApi},
     config::Config,
@@ -57,8 +57,10 @@ pub async fn validate(config: &Config, run: &Path, options: Vec<HostOption>) -> 
             stop(child).await;
             continue;
         }
-        // Each provider under a name of its own, so a host's live providers are untouched.
-        let named = |name: &str| format!("validate-{scratch}-{name}");
+        // Each provider under a name of its own, added by merge patch to an
+        // external host, so the host's live providers are untouched.
+        let prefix = format!("validate-{scratch}-");
+        let named = |name: &str| format!("{prefix}{name}");
         let configuration = Configuration {
             providers: mine
                 .iter()
@@ -72,8 +74,12 @@ pub async fn validate(config: &Config, run: &Path, options: Vec<HostOption>) -> 
                 .collect(),
         };
         let runtime = crate::runtime::Runtime::new(crate::runtime::remote::registry(host.clone(), &hello));
-        let result = crate::configure_each(&host, &runtime, &configuration, &Default::default()).await;
-        let declarations = runtime.providers().await.unwrap_or_default();
+        let kept = Default::default();
+        let document = if child.is_some() { crate::Document::Owned { kept: &kept } } else { crate::Document::Shared };
+        let result = match crate::configure_each(&host, &runtime, &configuration, document).await {
+            Ok(refused) => runtime.providers().await.map(|declarations| (refused, declarations)).map_err(|e| e.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
         runtime.stop();
         if child.is_none() {
             let removed: serde_json::Map<_, _> =
@@ -81,10 +87,10 @@ pub async fn validate(config: &Config, run: &Path, options: Vec<HostOption>) -> 
             let _ = host.configure(ConfigUpdate::MergePatch(serde_json::json!({ "providers": removed }))).await;
         }
         stop(child).await;
-        let refused = result.map_err(|error| format!("host {}: {error}", option.name))?;
+        let (refused, declarations) = result.map_err(|error| format!("host {}: {error}", option.name))?;
         for name in mine.keys() {
             let verdict = match refused.get(&named(name)) {
-                Some(reason) => Verdict::Refused { reason: reason.replace(&named(name), name) },
+                Some(reason) => Verdict::Refused { reason: reason.replace(&prefix, "") },
                 None => declarations
                     .iter()
                     .find(|d| d.provider == named(name))

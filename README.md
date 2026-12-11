@@ -206,7 +206,9 @@ The daemon discovers loadable modules from host `hello`, then sends only the
 providers assigned to each host. A host takes each provider on its own: one it
 or drydockd refuses (a module refusing its settings, say) leaves the others
 configured and ready, and reports `unknown` readiness reading `configuration
-refused: ` and the reason; calls to it are refused with that readiness. A failed optional host is logged and skipped;
+refused: ` and the reason; calls to it are refused with that readiness. It is
+tried again only when its host is configured afresh, so fix it and restart
+drydockd, after `drydock validate` passes. A failed optional host is logged and skipped;
 providers with no available module remain visible with a missing-tool reason.
 The Rust host is bundled. TypeScript/Python
 companions (`drydock-host-typescript`, `drydock-host-python`) become candidates

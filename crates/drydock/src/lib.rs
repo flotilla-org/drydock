@@ -94,49 +94,76 @@ impl HostStatus {
 pub fn configuration_refused(reason: &str) -> Readiness {
     Readiness::Unknown { reason: format!("configuration refused: {reason}") }
 }
-/// A refusal of the configuration itself, as against a host that cannot answer.
+/// A refusal of the configuration itself, as against a host that cannot
+/// answer or any other failure, which is the host's.
 fn refusal(error: &client::Error) -> Option<String> {
     match error {
-        client::Error::Protocol(ProtocolError::Unavailable { .. }) => None,
-        client::Error::Protocol(error) => Some(error.to_string()),
+        client::Error::Protocol(error @ ProtocolError::Refused { .. }) => Some(error.to_string()),
         _ => None,
     }
+}
+/// Whose document a host's configuration is, when providers are configured on it.
+#[derive(Clone, Copy)]
+pub(crate) enum Document<'a> {
+    /// drydockd's own: each configure replaces it. `kept` are the providers
+    /// the host accepted last time.
+    Owned { kept: &'a std::collections::BTreeSet<String> },
+    /// Shared with providers drydockd does not own, such as an external
+    /// host's live ones: each provider is added by merge patch, and nothing
+    /// else on the host changes.
+    Shared,
 }
 /// Configure each provider of `configuration` on the host and then in
 /// `runtime`, one at a time, so a provider either refuses leaves the others
 /// configured. Returns each refused provider with its reason; any other
-/// failure is the host's. `kept` are the providers the host accepted last
-/// time: they are configured together first, so a host still holding them
-/// keeps them, and their state, while the rest are tried one by one.
+/// failure is the host's.
+///
+/// On an owned document the whole document goes first, in one call, or, when
+/// some were refused last time, the `kept` ones do, so a host still holding
+/// them keeps them, and their state. Only after a refusal is each remaining
+/// provider tried on its own, each trial replacing the document with those
+/// accepted so far and it: O(n) calls, each re-validating the accepted ones,
+/// which a document of a few providers affords.
 pub(crate) async fn configure_each(
     host: &Client,
     runtime: &runtime::Runtime,
     configuration: &Configuration,
-    kept: &std::collections::BTreeSet<String>,
+    document: Document<'_>,
 ) -> Result<BTreeMap<String, String>, client::Error> {
     let for_host = |providers: &BTreeMap<String, ProviderConfiguration>| Configuration {
         providers: providers.iter().map(|(name, p)| (name.clone(), p.for_host())).collect(),
     };
     let mut refused = BTreeMap::new();
-    // The whole document at once, or, when some were refused last time, those that were not.
-    let first: BTreeMap<_, _> = if kept.is_empty() {
-        configuration.providers.clone()
-    } else {
-        configuration.providers.iter().filter(|(name, _)| kept.contains(*name)).map(|(n, p)| (n.clone(), p.clone())).collect()
-    };
-    let mut accepted = match host.configure(ConfigUpdate::Replace(for_host(&first))).await {
-        Ok(()) => first,
-        Err(error) if refusal(&error).is_some() => BTreeMap::new(),
-        Err(error) => return Err(error),
-    };
+    let mut accepted = BTreeMap::new();
+    if let Document::Owned { kept } = document {
+        // The whole document at once, or, when some were refused last time, those that were not.
+        let first: BTreeMap<_, _> = if kept.is_empty() {
+            configuration.providers.clone()
+        } else {
+            configuration.providers.iter().filter(|(name, _)| kept.contains(*name)).map(|(n, p)| (n.clone(), p.clone())).collect()
+        };
+        match host.configure(ConfigUpdate::Replace(for_host(&first))).await {
+            Ok(()) => accepted = first,
+            Err(error) if refusal(&error).is_some() => {}
+            Err(error) => return Err(error),
+        }
+    }
     for (name, p) in &configuration.providers {
         if accepted.contains_key(name) {
             continue;
         }
-        let mut trial = accepted.clone();
-        trial.insert(name.clone(), p.clone());
-        match host.configure(ConfigUpdate::Replace(for_host(&trial))).await {
-            Ok(()) => accepted = trial,
+        let update = match document {
+            Document::Owned { .. } => {
+                let mut trial = accepted.clone();
+                trial.insert(name.clone(), p.clone());
+                ConfigUpdate::Replace(for_host(&trial))
+            }
+            Document::Shared => ConfigUpdate::MergePatch(serde_json::json!({ "providers": { name: p.for_host() } })),
+        };
+        match host.configure(update).await {
+            Ok(()) => {
+                accepted.insert(name.clone(), p.clone());
+            }
             Err(error) => match refusal(&error) {
                 Some(reason) => {
                     refused.insert(name.clone(), reason);
@@ -155,10 +182,10 @@ pub(crate) async fn configure_each(
             Ok(()) => {
                 configured.insert(name, p);
             }
-            Err(error @ ProtocolError::Unavailable { .. }) => return Err(client::Error::Protocol(error)),
-            Err(error) => {
+            Err(error @ ProtocolError::Refused { .. }) => {
                 refused.insert(name, error.to_string());
             }
+            Err(error) => return Err(client::Error::Protocol(error)),
         }
     }
     Ok(refused)
@@ -459,7 +486,7 @@ impl Supervisor {
                     if !initialized {
                         client.reconnect(runtime::remote::registry(raw_client.clone(), &raw_hello)).await;
                         // One provider's refusal leaves the others configured. Runtime calls carry their own deadlines.
-                        refused = configure_each(&raw_client, &client, &configuration, &kept).await?;
+                        refused = configure_each(&raw_client, &client, &configuration, Document::Owned { kept: &kept }).await?;
                         for (name, reason) in &refused {
                             tracing::warn!(host = %spec.name, provider = %name, reason = %masker.text(reason), "provider configuration refused");
                         }

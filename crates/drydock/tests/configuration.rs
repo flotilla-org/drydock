@@ -58,7 +58,9 @@ push = { username = 'bot', credential = { env = 'PUSH' } }
 #[tokio::test]
 async fn one_refused_provider_leaves_the_others_ready() {
     let dir = tempfile::tempdir().unwrap();
-    let text = format!("[providers.alpha]\n{GOOD}[providers.broken]\n{BAD}[providers.omega]\n{GOOD}");
+    // `relayed` the host takes, but drydockd refuses: its module reads no webhooks.
+    let relayed = "events = { relay = 'https://relay.example/i/lab', source = 'reference', token = { env = 'RELAY_TOKEN' } }\n";
+    let text = format!("[providers.alpha]\n{GOOD}[providers.broken]\n{BAD}[providers.omega]\n{GOOD}[providers.relayed]\n{GOOD}{relayed}");
     let (daemon, host) = daemon(dir.path(), &text).await;
     assert_eq!(readiness(&daemon, "alpha"), Readiness::Ready);
     assert_eq!(readiness(&daemon, "omega"), Readiness::Ready);
@@ -68,6 +70,8 @@ async fn one_refused_provider_leaves_the_others_ready() {
         assert!(daemon.list(provider).await.unwrap().is_empty());
     }
     assert!(matches!(daemon.list("broken").await, Err(Error::NotReady(r)) if r == broken));
+    let relayed = readiness(&daemon, "relayed");
+    assert!(refused(&relayed, "reads no webhooks"), "{relayed:?}");
     host.abort();
 }
 
@@ -94,6 +98,10 @@ async fn pulling_from_a_private_registry_anonymously_is_refused() {
 async fn validate_reports_each_provider_without_a_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let (host, task) = reference(dir.path()).await;
+    // A provider the host already serves, which validating must leave alone.
+    let live = Client::unix(&host).unwrap();
+    let patch = serde_json::json!({ "providers": { "live": { "module": "reference", "settings": { "owned": true } } } });
+    live.configure(drydock::api::ConfigUpdate::MergePatch(patch)).await.unwrap();
     let validate = |text: String| {
         let config = dir.path().join("drydock.toml");
         std::fs::write(&config, text).unwrap();
@@ -128,7 +136,8 @@ async fn validate_reports_each_provider_without_a_daemon() {
     assert_eq!(providers["private"]["status"], "refused");
     assert!(providers["private"]["reason"].as_str().unwrap().contains("ghcr"));
     assert_eq!(providers["absent"]["status"], "missing_tool");
-    assert!(Client::unix(&host).unwrap().providers().await.unwrap().is_empty());
+    let left: Vec<_> = live.providers().await.unwrap().into_iter().map(|p| p.provider).collect();
+    assert_eq!(left, ["live"]);
     assert!(!dir.path().join("no-daemon.sock").exists());
 
     let output = validate(format!("[providers.good]\n{GOOD}")).await;
