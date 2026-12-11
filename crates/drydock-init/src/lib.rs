@@ -35,7 +35,10 @@ pub fn firecracker_appends(devices: usize) -> usize {
 /// defaults without `8250.nr_uarts=0`, so the serial console is the init's
 /// and the agent's log, and `reboot=k panic=1`, so that the init's reboot or
 /// a kernel panic ends the VMM. The root is the read-only base.
-const BOOT_PARAMETERS: &str = "console=ttyS0 reboot=k panic=1 nomodule i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce ro";
+/// `dummy.numdummies=0`: the built-in dummy driver makes no `dummy0` of its
+/// own beside the init's `drydock0`.
+const BOOT_PARAMETERS: &str =
+    "console=ttyS0 reboot=k panic=1 nomodule i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce dummy.numdummies=0 ro";
 
 /// One directory of the data drive mounted at a guest path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,6 +234,24 @@ impl Config {
 
 /// The guest kernel's configuration: what drydock requires of it, and what
 /// a given `.config` says of itself.
+/// The links a /dev has beside its device nodes, which devtmpfs does not
+/// make: `fd` and the three standard streams, into `/proc/self/fd`.
+pub const STANDARD_LINKS: [(&str, &str); 4] =
+    [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")];
+
+/// Makes [`STANDARD_LINKS`] in `dev`, leaving any entry already at one of
+/// their names as it is.
+#[cfg(unix)]
+pub fn link_standard_streams(dev: &std::path::Path) -> std::io::Result<()> {
+    for (name, target) in STANDARD_LINKS {
+        match std::os::unix::fs::symlink(target, dev.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
 pub mod kernel {
     /// The fragment drydock's guest kernel is built with, over Firecracker's
     /// own guest configuration (see `kernel/README.md`).
@@ -342,6 +363,33 @@ mod tests {
             Err(error) => {
                 assert!(length > COMMAND_LINE_LIMIT);
                 assert_eq!(error, ConfigError::TooLong { length, limit: COMMAND_LINE_LIMIT });
+            }
+        }
+    }
+
+    // A /dev gets each standard link once: missing ones are made pointing
+    // into /proc/self/fd, and an entry already at a name is left as it was,
+    // so the init can run it over a /dev that has some of them.
+    #[hegel::test]
+    fn standard_links_are_made_and_existing_entries_kept(tc: hegel::TestCase) {
+        let dev = tempfile::tempdir().unwrap();
+        let mut kept = Vec::new();
+        for (name, _) in STANDARD_LINKS {
+            if tc.draw(gs::booleans()) {
+                std::fs::write(dev.path().join(name), name).unwrap();
+                kept.push(name);
+            }
+        }
+        link_standard_streams(dev.path()).unwrap();
+        link_standard_streams(dev.path()).unwrap();
+        for (name, target) in STANDARD_LINKS {
+            let path = dev.path().join(name);
+            if kept.contains(&name) {
+                // Look at the entry itself: following a link to fd 0 would read stdin.
+                assert!(std::fs::symlink_metadata(&path).unwrap().is_file(), "{name} was replaced");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), name, "{name} was replaced");
+            } else {
+                assert_eq!(std::fs::read_link(&path).unwrap(), std::path::Path::new(target));
             }
         }
     }

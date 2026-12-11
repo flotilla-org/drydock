@@ -100,6 +100,8 @@ fn setup() -> io::Result<Config> {
     mounted("cgroup2", "/sys/fs/cgroup", "cgroup2", quiet, Some(c"nsdelegate"))?;
     mounted("devpts", "/dev/pts", "devpts", MountFlags::NOSUID | MountFlags::NOEXEC, Some(c"ptmxmode=0666,mode=0620"))?;
     mounted("tmpfs", "/dev/shm", "tmpfs", MountFlags::NOSUID | MountFlags::NODEV, Some(c"mode=1777"))?;
+    // devtmpfs makes device nodes only; programs such as nft open /dev/stdin.
+    context("/dev links", drydock_init::link_standard_streams(Path::new("/dev")))?;
     mounted("tmpfs", "/run", "tmpfs", MountFlags::NOSUID | MountFlags::NODEV, Some(c"mode=0755"))?;
     data(&config)?;
     context("network", network::configure())?;
