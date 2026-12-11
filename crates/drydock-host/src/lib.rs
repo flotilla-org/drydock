@@ -3,6 +3,8 @@ pub mod daytona;
 pub mod docker_engine;
 pub mod docker_sandboxes;
 pub mod e2b;
+#[cfg(target_os = "linux")]
+pub mod firecracker;
 pub mod kit;
 pub use drydock_provider as module;
 pub mod local;

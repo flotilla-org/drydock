@@ -666,7 +666,9 @@ Wire conventions chosen for this first protocol version:
   `size_changed` with that size, not another running event; a size no longer
   stated emits nothing.
 - Retry hints are whole seconds. Modules do not retry. Capability flags govern
-  optional suspend/resume, export, exec, usage and quota operations. A resume
+  optional suspend/resume, pause, export, exec, usage and quota operations.
+  Pause stops an environment with its memory held where it runs, beside a
+  suspend that may write it out; both answer a token that resume takes. A resume
   token is valid only at the same provider. Usage periods are RFC 3339 start/end;
   quota credit units are provider-defined.
 - Relay and exec responses upgrade to raw streams. Dial names the agent's TCP
@@ -681,7 +683,7 @@ Wire conventions chosen for this first protocol version:
 
 Per-environment routes use `/v1/providers/{provider}/environments`: POST provisions,
 GET lists, and GET/DELETE on `/{id}` inspect/destroy. Reach (POST), relay (GET),
-suspend/resume/exec/export (POST) append their operation after `/{id}`.
+suspend/resume/pause/exec/export (POST) append their operation after `/{id}`.
 Provider-level prepare, credential, usage and quota stay directly under
 `/v1/providers/{provider}`. IDs such as `usage` and `quota` therefore remain opaque
 without colliding with provider-level operations. There are no route aliases.
