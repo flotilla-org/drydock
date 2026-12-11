@@ -35,6 +35,8 @@ const AGENT_PORT: u16 = 7811;
 const TRAFFIC_HEADER: &str = "e2b-traffic-access-token";
 /// E2B's largest page of sandboxes.
 const SANDBOX_PAGE_LIMIT: &str = "100";
+/// How many pause detail reads one list makes at once.
+const DETAIL_READS_AT_ONCE: usize = 8;
 const SANDBOX_PAGES: Paging = Paging { rows: None, cursor: "nextToken", next: Next::Header("x-next-token") };
 
 #[derive(Serialize)]
@@ -119,7 +121,7 @@ struct NewSandbox<'a> {
     #[serde(rename = "autoPause")]
     auto_pause: bool,
     /// Asks E2B's timeout pause to keep memory. E2B may still keep the disk
-    /// only (see [`kept`]); the API has no strict form of it.
+    /// only (see [`PauseRead::kept`]); the API has no strict form of it.
     #[serde(rename = "autoPauseMemory")]
     auto_pause_memory: bool,
     metadata: &'a BTreeMap<String, String>,
@@ -367,30 +369,36 @@ struct PauseRead {
     envd_unresponsive: bool,
 }
 impl PauseRead {
+    const UNKNOWN: Self = Self { mode: None, envd_unresponsive: false };
     fn of(v: &Sandbox) -> Self {
         Self { mode: v.pause_mode.clone(), envd_unresponsive: v.envd_unresponsive }
     }
-}
-
-/// What a pause kept, from E2B's pause mode. `full` kept memory, unless the
-/// snapshot was taken over an unresponsive guest agent: E2B then refuses to
-/// resume that memory, and only a boot from the disk resumes it. Any other
-/// mode, or none (still pausing, or an event from before E2B stated it),
-/// says nothing.
-fn kept(mode: Option<&str>, envd_unresponsive: bool) -> Option<Kept> {
-    match mode? {
-        "full" if envd_unresponsive => Some(Kept::Disk),
-        "full" => Some(Kept::Memory),
-        "filesystem" => Some(Kept::Disk),
-        _ => None,
+    /// What the pause kept, from E2B's pause mode. `full` kept memory, unless
+    /// the snapshot was taken over an unresponsive guest agent: E2B then
+    /// refuses to resume that memory, and only a boot from the disk resumes
+    /// it. Any other mode, or none (still pausing), says nothing.
+    fn kept(&self) -> Option<Kept> {
+        match self.mode.as_deref()? {
+            "full" if self.envd_unresponsive => Some(Kept::Disk),
+            "full" => Some(Kept::Memory),
+            "filesystem" => Some(Kept::Disk),
+            _ => None,
+        }
+    }
+    /// E2B's words for the pause, beside its state name.
+    fn reason(&self) -> Option<String> {
+        let mode = self.mode.as_deref().map(|m| format!("pauseMode {m}"));
+        let unresponsive = self.envd_unresponsive.then(|| "envdUnresponsiveAtPause".to_owned());
+        let words: Vec<String> = mode.into_iter().chain(unresponsive).collect();
+        (!words.is_empty()).then(|| words.join("; "))
     }
 }
-/// E2B's words for a pause, beside its state name.
-fn pause_reason(mode: Option<&str>, envd_unresponsive: bool) -> Option<String> {
-    let mode = mode.map(|m| format!("pauseMode {m}"));
-    let unresponsive = envd_unresponsive.then(|| "envdUnresponsiveAtPause".to_owned());
-    let words: Vec<String> = mode.into_iter().chain(unresponsive).collect();
-    (!words.is_empty()).then(|| words.join("; "))
+/// What a paused delivery's `pause_mode` says the pause kept. Only
+/// `filesystem` says: the event does not carry `envdUnresponsiveAtPause`, so a
+/// `full` pause may hold memory E2B refuses to resume, and the detail read
+/// (a list or an inspect) says which.
+fn event_kept(mode: Option<&str>) -> Option<Kept> {
+    (mode == Some("filesystem")).then_some(Kept::Disk)
 }
 
 trait Recover<T> {
@@ -464,8 +472,8 @@ impl E2b {
             Some("running") => Observation::Running,
             // E2B does not say whether its timeout or a client paused it.
             Some("paused") => {
-                reason = pause_reason(pause.mode.as_deref(), pause.envd_unresponsive);
-                Observation::Stopped { cause: None, kept: kept(pause.mode.as_deref(), pause.envd_unresponsive) }
+                reason = pause.reason();
+                Observation::Stopped { cause: None, kept: pause.kept() }
             }
             // A create answer carries no state, and no vendor row is reported.
             _ => Observation::Unknown { reason: UnknownReason::ProviderStateUnknown },
@@ -491,12 +499,13 @@ impl E2b {
     /// fails, or that finds the pause still under way, says nothing, and the
     /// next list reads it again.
     async fn listed_pause(&self, row: &Sandbox, c: &Credentials) -> PauseRead {
-        let unknown = PauseRead { mode: None, envd_unresponsive: false };
+        let unknown = PauseRead::UNKNOWN;
         if row.state.as_deref() != Some("paused") {
             self.pauses.recover().remove(&*row.id);
             return unknown;
         }
         if let Some((end_at, pause)) = self.pauses.recover().get(&*row.id)
+            && end_at.is_some()
             && *end_at == row.end_at
         {
             return pause.clone();
@@ -506,7 +515,10 @@ impl E2b {
             return unknown;
         }
         let pause = PauseRead::of(&detail);
-        self.pauses.recover().insert(row.id.to_string(), (row.end_at, pause.clone()));
+        // Without an `endAt` a later pause could not be told from this one.
+        if row.end_at.is_some() {
+            self.pauses.recover().insert(row.id.to_string(), (row.end_at, pause.clone()));
+        }
         pause
     }
     async fn template(&self, name: &str, c: &Credentials) -> Result<Option<Template>> {
@@ -830,12 +842,11 @@ impl Provider for E2b {
         let rows = self.api.paged::<Sandbox>(url, &SANDBOX_PAGES, c).await?;
         let listed: BTreeSet<&str> = rows.iter().map(|v| &*v.id).collect();
         self.pauses.recover().retain(|id, _| listed.contains(id.as_str()));
-        let mut environments = Vec::with_capacity(rows.len());
-        for v in rows {
-            let pause = self.listed_pause(&v, c).await;
-            environments.push(self.environment(v, Some(pause))?);
+        let mut pauses = Vec::with_capacity(rows.len());
+        for chunk in rows.chunks(DETAIL_READS_AT_ONCE) {
+            pauses.extend(futures::future::join_all(chunk.iter().map(|v| self.listed_pause(v, c))).await);
         }
-        Ok(environments)
+        rows.into_iter().zip(pauses).map(|(v, pause)| self.environment(v, Some(pause))).collect()
     }
     async fn inspect(&self, id: &str, c: &Credentials) -> Result<Environment> {
         self.environment(self.sandbox(id, c).await?, None)
@@ -905,7 +916,7 @@ struct LifecycleData {
     kill_reason: Option<String>,
     sandbox_metadata: Option<BTreeMap<String, String>>,
     /// What a pause saved: the snapshot taken, not the one asked for.
-    pause_mode: Option<String>,
+    pause_mode: Option<Text>,
 }
 /// Each lifecycle event states one sandbox; E2B's event type (the body's
 /// `type`, which the relay gives as the event name) as its state; the kill
@@ -924,8 +935,8 @@ impl VendorEvents for E2b {
         let data = v.event_data;
         let (state, reason) = match state {
             Some(Observation::Stopped { cause, .. }) => {
-                let mode = data.pause_mode.as_deref();
-                (Some(Observation::Stopped { cause: cause.clone(), kept: kept(mode, false) }), pause_reason(mode, false))
+                let pause = PauseRead { mode: data.pause_mode.clone(), envd_unresponsive: false };
+                (Some(Observation::Stopped { cause: cause.clone(), kept: event_kept(data.pause_mode.as_deref()) }), pause.reason())
             }
             state => (state.clone(), data.kill_reason),
         };
@@ -1266,8 +1277,25 @@ mod tests {
         assert_eq!(script.asked(), [list.clone(), detail.clone(), list.clone(), list, detail]);
     }
 
-    // A paused event says what the pause kept, from its pause_mode; one from
-    // before E2B stated it says nothing.
+    // A listed pause whose row gives no endAt is read on every list: a later
+    // pause of the sandbox could not be told from it.
+    #[tokio::test]
+    async fn a_pause_without_end_at_is_read_on_every_list() {
+        let row = r#"[{"sandboxID":"sbx1","state":"paused"}]"#;
+        let detail = r#"{"sandboxID":"sbx1","state":"paused","pauseMode":"full"}"#;
+        let (e2b, script) = e2b(Ownership::OwnedAccount, vec![(200, row), (200, detail), (200, row), (200, detail)]).await;
+        for _ in 0..2 {
+            assert_eq!(e2b.list(&key()).await.unwrap()[0].state, Observation::Stopped { cause: None, kept: Some(Kept::Memory) });
+        }
+        let (list, read) = (asked("GET", "/v2/sandboxes"), asked("GET", "/sandboxes/sbx1"));
+        assert_eq!(script.asked(), [list.clone(), read.clone(), list, read]);
+    }
+
+    // A paused event says the pause kept the disk only when its pause_mode
+    // is filesystem. A full one says nothing: the event does not carry
+    // envdUnresponsiveAtPause, so it cannot tell memory E2B will resume from
+    // memory it refuses to, and the detail read says which. One from before
+    // E2B stated a mode says nothing either. E2B's words stay beside it.
     #[tokio::test]
     async fn a_paused_event_reports_its_pause_mode() {
         let (e2b, _) = e2b(Ownership::OwnedAccount, vec![]).await;
@@ -1281,10 +1309,17 @@ mod tests {
                 body,
             };
             let [observation] = <[_; 1]>::try_from(e2b.operations().events.unwrap().event(delivery).await.unwrap()).unwrap();
-            seen.push(observation.state);
+            seen.push((observation.state, observation.vendor.reason));
         }
         let stopped = |kept| Some(Observation::Stopped { cause: None, kept });
-        assert_eq!(seen, [stopped(Some(Kept::Disk)), stopped(Some(Kept::Memory)), stopped(None)]);
+        assert_eq!(
+            seen,
+            [
+                (stopped(Some(Kept::Disk)), Some("pauseMode filesystem".into())),
+                (stopped(None), Some("pauseMode full".into())),
+                (stopped(None), None)
+            ]
+        );
     }
 
     // A request becomes E2B's network as asked; a read network's digest keeps
