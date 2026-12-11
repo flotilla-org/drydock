@@ -180,7 +180,10 @@ fn resolver() -> io::Result<()> {
 /// set cut to the configured capabilities.
 fn start_agent(config: &Config) -> io::Result<u32> {
     // Fail closed: without the kernel's count, try every bit the mask has;
-    // the kernel answers EINVAL past its last capability.
+    // the kernel answers EINVAL past its last capability, and numbers its
+    // capabilities without gaps, so the first EINVAL ends them. Only the
+    // child's bounding set is cut: init keeps its own capabilities, as the
+    // guest's trusted root that mounts, reaps and powers off.
     let last: u32 = fs::read_to_string("/proc/sys/kernel/cap_last_cap").ok().and_then(|n| n.trim().parse().ok()).unwrap_or(63);
     let keep = config.capabilities;
     let mut command = Command::new(AGENT_PATH);
