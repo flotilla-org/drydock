@@ -29,7 +29,9 @@ fn internal(reason: impl Into<String>, error: impl std::fmt::Display) -> Protoco
     ProtocolError::Internal { reason: reason.into(), provider_error: error.to_string() }
 }
 
-/// One image's layers, pulled into `work` as plain tars, bottom first.
+/// One image's layers, pulled into `work` as plain tars, bottom first,
+/// together unpacking to no more than `budget` bytes, which they spend.
+#[allow(clippy::too_many_arguments)]
 pub async fn pull(
     http: Arc<dyn rigging_http_client::HttpClient>,
     reference: &str,
@@ -37,6 +39,7 @@ pub async fn pull(
     platform: &Platform,
     work: &Path,
     name: &str,
+    budget: &mut u64,
 ) -> Result<Vec<PathBuf>> {
     let image = ImageRef::parse(reference)?;
     let registry = Registry::new(http, &image.registry, credential, None)?;
@@ -52,14 +55,15 @@ pub async fn pull(
     let mut layers = Vec::new();
     for (n, layer) in manifest.layers()?.into_iter().enumerate() {
         let tar = work.join(format!("{name}-{n}.tar"));
-        pull_layer(&registry, &image.repository, &layer, &tar).await?;
+        *budget -= pull_layer(&registry, &image.repository, &layer, &tar, *budget).await?;
         layers.push(tar);
     }
     Ok(layers)
 }
 
-/// A layer, verified against its digest, then unpacked to a plain tar.
-async fn pull_layer(registry: &Registry, repository: &str, layer: &Descriptor, tar: &Path) -> Result<()> {
+/// A layer, verified against its digest, then unpacked to a plain tar of at
+/// most `budget` bytes: a small gzip can claim any size. Its size unpacked.
+async fn pull_layer(registry: &Registry, repository: &str, layer: &Descriptor, tar: &Path, budget: u64) -> Result<u64> {
     let gzip = GZIP_LAYERS.contains(&layer.media_type.as_str());
     if !gzip && layer.media_type != PLAIN_LAYER {
         return Err(refused(format!("the Firecracker module reads gzip and plain tar layers, not {}", layer.media_type)));
@@ -70,18 +74,25 @@ async fn pull_layer(registry: &Registry, repository: &str, layer: &Descriptor, t
     file.flush().map_err(|e| internal("cannot store a layer", e))?;
     drop(file);
     let (pulled_path, tar) = (pulled.clone(), tar.to_path_buf());
-    tokio::task::spawn_blocking(move || -> io::Result<()> {
+    let unpacked = tokio::task::spawn_blocking(move || -> io::Result<u64> {
         if gzip {
-            let mut input = flate2::read::GzDecoder::new(BufReader::new(File::open(&pulled_path)?));
-            io::copy(&mut input, &mut BufWriter::new(File::create(&tar)?))?;
-            std::fs::remove_file(&pulled_path)
+            let input = flate2::read::GzDecoder::new(BufReader::new(File::open(&pulled_path)?));
+            let written = io::copy(&mut input.take(budget.saturating_add(1)), &mut BufWriter::new(File::create(&tar)?))?;
+            std::fs::remove_file(&pulled_path)?;
+            Ok(written)
         } else {
-            std::fs::rename(&pulled_path, &tar)
+            let size = std::fs::metadata(&pulled_path)?.len();
+            std::fs::rename(&pulled_path, &tar)?;
+            Ok(size)
         }
     })
     .await
     .map_err(|e| internal("unpacking a layer stopped", e))?
-    .map_err(|e| internal(format!("cannot unpack layer {}", layer.digest), e))
+    .map_err(|e| internal(format!("cannot unpack layer {}", layer.digest), e))?;
+    if unpacked > budget {
+        return Err(refused(format!("layer {} unpacks past what is left of the instance's unpacked_bytes ({budget} bytes)", layer.digest)));
+    }
+    Ok(unpacked)
 }
 
 /// What a flattened image holds.
