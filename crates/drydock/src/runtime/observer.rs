@@ -218,12 +218,23 @@ async fn probe(instance: &Instance) -> bool {
     // Together, so one slow inspect holds the observer for one request
     // timeout at most, however many environments are watched.
     let probes = due.into_iter().map(|(id, settles)| async move {
-        let read = instance.call_with_budget(Gate::Inspect, false, None, |p, c| async move { p.inspect(&id, &c).await });
+        let target = id.clone();
+        let read = instance.call_with_budget(Gate::Inspect, false, None, |p, c| async move { p.inspect(&target, &c).await });
         // Gone and unknown end a wait for any state, as `until` has it: the
         // list records them, and the watch ends with them.
         match tokio::time::timeout(instance.request_timeout, read).await {
             Ok(Ok(row)) => settles.by(&row.state) || matches!(row.state, Observation::Gone { .. } | Observation::Unknown { .. }),
-            Ok(Err(ProtocolError::NotFound { .. })) => true,
+            Ok(Err(ProtocolError::NotFound { .. })) => {
+                // Absent at the vendor: settled for a destroy. Any other watch
+                // ends here, since no list will show the row it waits for.
+                if settles != Settles::Gone
+                    && let Some(watch) = instance.observed.watches.recover().remove(&id)
+                {
+                    let settle_ms = u64::try_from(watch.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    tracing::info!(provider = %instance.name, environment_id = %id, operation = watch.operation, settle_ms, seen = "absent", "operation ended unsettled");
+                }
+                true
+            }
             Ok(Err(_)) | Err(_) => false,
         }
     });
