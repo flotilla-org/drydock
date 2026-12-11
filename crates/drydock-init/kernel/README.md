@@ -28,6 +28,14 @@ install -m 0644 .config "$KERNELS/vmlinux.config"
 sha256sum "$KERNELS/vmlinux"
 ```
 
-`merge_config.sh` warns about any option `olddefconfig` dropped; the module's
-check of the result is the authority. Put the digest in the provider's
-settings beside the path.
+`merge_config.sh -m` does not report an option that `make olddefconfig` then
+drops, as it does a child whose parent the base turns off. Check the result
+before installing it; this prints each option of the fragment the `.config`
+lacks, and prints nothing when the kernel will pass the module's check:
+
+```sh
+grep '^CONFIG_' /path/to/drydock/crates/drydock-init/kernel/drydock.config | grep -vxFf .config
+```
+
+The module's check of the installed `.config` is the authority. Put the digest
+in the provider's settings beside the path.
