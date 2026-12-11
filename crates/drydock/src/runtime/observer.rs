@@ -90,11 +90,7 @@ pub(super) fn spawn(
                     continue;
                 }
                 // A new watch may be due sooner than the probe awaited.
-                _ = observed.watch_now.notified() => {
-                    let Some(instance) = weak.upgrade() else { break };
-                    settle(&instance);
-                    continue;
-                }
+                _ = observed.watch_now.notified() => continue,
                 // A watched environment the vendor says has settled is listed now.
                 _ = probe => {
                     let Some(instance) = weak.upgrade() else { break };
@@ -106,11 +102,12 @@ pub(super) fn spawn(
                     relay::Next::Delivery(delivery) => {
                         let Some(instance) = weak.upgrade() else { break };
                         let reader = relay.as_mut().expect("a frame came from the relay");
+                        let read_from = tokio::time::Instant::now();
                         match deliver(&instance, &mut seen, &mut pushed, &delivery).await {
                             Ok(()) => reader.commit(delivery.cursor),
                             Err(()) => reader.reconnect(),
                         }
-                        settle(&instance);
+                        settle(&instance, read_from);
                         continue;
                     }
                 },
@@ -129,6 +126,7 @@ pub(super) fn spawn(
             }
             let generation = instance.auth.recover().generation;
             let observation_generation = *instance.observation_generation.recover();
+            let read_from = tokio::time::Instant::now();
             let rows = tokio::select! {
                 result = instance.call_with_budget(Gate::List, true, None, |p,c| async move { p.list(&c).await }) => match result {
                     Ok(rows) => rows,
@@ -151,7 +149,7 @@ pub(super) fn spawn(
                 _ = stopping.changed() => break,
             };
             reconcile(&instance, &mut seen, &mut pushed, rows, observation_generation, way);
-            settle(&instance);
+            settle(&instance, read_from);
             if let (Some(cursor), Some(reader)) = (gap, relay.as_mut()) {
                 reader.commit(cursor);
             }
@@ -165,13 +163,21 @@ pub(super) fn spawn(
 /// End each watch whose environment the observer now holds settled, or gone
 /// or in an unknown state when it was to settle otherwise, logging how long
 /// it took. A destroyed environment is settled once a list has recorded its
-/// destruction.
-fn settle(instance: &Instance) {
+/// destruction. Only a watch that began before the observer read the vendor,
+/// at `read_from`, is judged: what the observer held before then can be a
+/// state the operation has since changed.
+fn settle(instance: &Instance, read_from: tokio::time::Instant) {
+    if instance.observed.watches.recover().values().all(|watch| watch.started >= read_from) {
+        return;
+    }
     // Locked in reconcile's order: destroyed, then the log.
     let destroyed = instance.destroyed.recover();
     let log = instance.events.shared.log.recover();
     let Some(rows) = log.inventories.get(&instance.name) else { return };
     instance.observed.watches.recover().retain(|id, watch| {
+        if watch.started >= read_from {
+            return true;
+        }
         let state = rows.iter().find(|row| &row.id == id).map(|row| &row.state);
         let ended = match state {
             Some(state) if watch.settles.by(state) => "settled",
