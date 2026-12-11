@@ -221,6 +221,10 @@ impl ProviderApi for Host {
         let provider = self.instance(p).await?;
         Ok(port(provider.operations().suspend_resume)?.suspend(id, &self.credentials).await?)
     }
+    async fn pause(&self, p: &str, id: &str) -> ApiResult<ResumeToken> {
+        let provider = self.instance(p).await?;
+        Ok(port(provider.operations().pause)?.pause(id, &self.credentials).await?)
+    }
     async fn resume(&self, p: &str, id: &str, token: &ResumeToken) -> ApiResult<()> {
         let provider = self.instance(p).await?;
         Ok(port(provider.operations().suspend_resume)?.resume(id, token.clone(), &self.credentials).await?)

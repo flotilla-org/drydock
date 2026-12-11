@@ -230,6 +230,7 @@ impl Provider for Reference {
         Operations {
             exec: Some(self),
             suspend_resume: Some(self),
+            pause: None,
             export: Some(self),
             usage: Some(self),
             quota: Some(self),
@@ -245,6 +246,7 @@ impl Provider for Reference {
             workspace_root: self.settings.workspace_root.clone(),
             suspend_resume: true,
             suspend_preserves_memory: Some(true),
+            pause: false,
             export: true,
             // A fixture with no guest network: it accepts deny-all and open, and enforces neither.
             egress: EgressCapability {
