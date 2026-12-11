@@ -180,7 +180,8 @@ fn settle(instance: &Instance) {
             _ => return true,
         };
         let settle_ms = u64::try_from(watch.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        tracing::info!(provider = %instance.name, environment_id = %id, operation = watch.operation, settle_ms, "operation {ended}");
+        let seen = state.map_or_else(|| "absent".to_owned(), |state| serde_json::to_string(state).unwrap_or_default());
+        tracing::info!(provider = %instance.name, environment_id = %id, operation = watch.operation, settle_ms, %seen, "operation {ended}");
         false
     });
 }

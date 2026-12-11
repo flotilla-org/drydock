@@ -1058,7 +1058,10 @@ and the list records the transition as any list does. The watch ends when the
 observer holds the environment settled, logging the time it took as
 `settle_ms` (`operation settled`), or after `wait_seconds`; the environment
 is then seen at the observer's usual interval. Other environments are still
-listed at that interval. With a relay the vendor's own events settle it, and
+listed at that interval. Each watched environment costs one inspect per
+probe, as a route call under the module's declared rate limits, so N
+operations started together make up to N inspects every 2 s while they
+settle. With a relay the vendor's own events settle it, and
 there is no watch.
 
 ### Vendor events

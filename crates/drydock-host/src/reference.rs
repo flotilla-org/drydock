@@ -154,7 +154,8 @@ impl Memory {
         }
     }
     /// Puts `id` in `phase` until the switch ends in `state`, or in `state`
-    /// at once when switches take no time.
+    /// at once when switches take no time. A switch begun mid-switch
+    /// replaces it, its time starting again: a fixture needs no more.
     fn begin_switch(&mut self, id: &str, switch_ms: u64, phase: TransitionPhase, state: Observation) {
         let Some(environment) = self.environments.get_mut(id) else { return };
         if switch_ms == 0 {

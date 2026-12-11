@@ -1025,6 +1025,40 @@ mod semantics_layer {
         next(|e| matches!(e, EventKind::Resumed)).await;
     }
 
+    // A destruction drydockd asked for is an event within moments of the
+    // vendor's answer, not at the observer's next list 30 s later.
+    #[tokio::test(start_paused = true)]
+    async fn a_destroy_settles_when_the_vendor_answers() {
+        let host = Runtime::new(reference::registry());
+        let request = serde_json::from_value(serde_json::json!({
+            "providers": {"a": {"module": "reference", "settings": {"poll_interval_ms": 30_000}}}
+        }))
+        .unwrap();
+        host.configure(ConfigUpdate::Replace(request)).await.unwrap();
+        host.credential("a", Secret::new("token")).await.unwrap();
+        let mut records = ProviderApi::observe(&host, None).await.unwrap();
+        assert!(matches!(records.next().await, Some(Ok(ObserveRecord::Snapshot { .. }))));
+        let request = vessel(&host).await;
+        let id = ProviderApi::provision(&host, "a", &request).await.unwrap().into_inner().id;
+        // The provision is watched too: it is listed within moments.
+        loop {
+            let record = tokio::time::timeout(std::time::Duration::from_secs(2), records.next()).await.unwrap().unwrap().unwrap();
+            if let ObserveRecord::Event { event: Event { event: EventKind::Created, .. } } = record {
+                break;
+            }
+        }
+        let started = tokio::time::Instant::now();
+        ProviderApi::destroy(&host, "a", &id).await.unwrap();
+        loop {
+            let record = tokio::time::timeout(std::time::Duration::from_secs(2), records.next()).await.unwrap().unwrap().unwrap();
+            if let ObserveRecord::Event { event: Event { event: EventKind::Gone { cause }, .. } } = record {
+                assert_eq!(cause, Some(GoneCause::DestroyedByRequest));
+                break;
+            }
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "gone after {:?}", started.elapsed());
+    }
+
     // An owned account is refused for a module that checks ownership itself.
     #[tokio::test]
     async fn owned_account_refuses_an_owner_scoped_module() {
