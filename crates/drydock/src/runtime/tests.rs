@@ -986,6 +986,45 @@ mod semantics_layer {
         }
     }
 
+    // An operation drydockd starts settles when the vendor has switched, not
+    // at the observer's next list: with lists 30 s apart and a vendor that
+    // answers at once and takes a second to stop or start, suspend and
+    // resume each answer, and their stop and start are events, within
+    // moments of the switch.
+    #[tokio::test(start_paused = true)]
+    async fn operations_settle_when_the_vendor_switches() {
+        let host = Runtime::new(reference::registry());
+        let request = serde_json::from_value(serde_json::json!({
+            "providers": {"a": {"module": "reference", "settings": {"switch_ms": 1000, "poll_interval_ms": 30_000}}}
+        }))
+        .unwrap();
+        host.configure(ConfigUpdate::Replace(request)).await.unwrap();
+        host.credential("a", Secret::new("token")).await.unwrap();
+        let mut records = ProviderApi::observe(&host, None).await.unwrap();
+        assert!(matches!(records.next().await, Some(Ok(ObserveRecord::Snapshot { .. }))));
+        let request = vessel(&host).await;
+        let id = ProviderApi::provision(&host, "a", &request).await.unwrap().into_inner().id;
+        let switch = std::time::Duration::from_secs(1);
+        let mut next = async |done: fn(&EventKind) -> bool| loop {
+            let record = tokio::time::timeout(std::time::Duration::from_secs(1), records.next()).await.unwrap().unwrap().unwrap();
+            if let ObserveRecord::Event { event } = record
+                && done(&event.event)
+            {
+                break;
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let token = ProviderApi::suspend(&host, "a", &id).await.unwrap();
+        let took = started.elapsed();
+        assert!(took >= switch && took < 2 * switch, "suspend settled after {took:?}");
+        next(|e| matches!(e, EventKind::Stopped { cause: Some(StopCause::SuspendedByRequest) })).await;
+        let started = tokio::time::Instant::now();
+        ProviderApi::resume(&host, "a", &id, &token).await.unwrap();
+        let took = started.elapsed();
+        assert!(took >= switch && took < 2 * switch, "resume settled after {took:?}");
+        next(|e| matches!(e, EventKind::Resumed)).await;
+    }
+
     // An owned account is refused for a module that checks ownership itself.
     #[tokio::test]
     async fn owned_account_refuses_an_owner_scoped_module() {
