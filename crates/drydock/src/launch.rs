@@ -317,6 +317,7 @@ mod tests {
                         ),
                     }
                 }
+                ("registry-1.docker.io", "/v2/library/debian/manifests/no-such-tag") => response.status(404),
                 ("auth.docker.io", "/token") => {
                     let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
                     assert_eq!(query["service"], "registry.docker.io");
@@ -350,9 +351,19 @@ mod tests {
                     let name = image.rsplit_once(':').unwrap().0;
                     assert_eq!(result.unwrap(), format!("{name}@{}", drydock_oci::sha256(MANIFEST)));
                 }
+                // The manifest's 401 challenge, the token, the manifest's
+                // redirect and the blob host: no retry, and no other host.
                 assert_eq!(registry.calls.load(Ordering::SeqCst), 4, "{image}");
             }
         }
+    }
+    // A tag the registry does not hold is a typed not-found, not a refusal,
+    // so a caller can tell a typo from a registry that turned it away.
+    #[tokio::test]
+    async fn a_missing_tag_is_not_found() {
+        let resolver = RegistryResolver::new().unwrap().with_http(Arc::new(Registry { calls: AtomicUsize::new(0), corrupt: false }));
+        let result = resolver.resolve("docker.io/library/debian:no-such-tag").await;
+        assert!(matches!(result, Err(Error::Protocol(ProtocolError::NotFound { .. }))), "{result:?}");
     }
     // Pins need no registry call. Explicit generation spans every byte in a
     // SHA-256 digest and registry ports, nested repositories and optional tags.
