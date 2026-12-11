@@ -179,7 +179,9 @@ fn resolver() -> io::Result<()> {
 /// configured PATH in its environment, the limits init set, and its bounding
 /// set cut to the configured capabilities.
 fn start_agent(config: &Config) -> io::Result<u32> {
-    let last: u32 = fs::read_to_string("/proc/sys/kernel/cap_last_cap").ok().and_then(|n| n.trim().parse().ok()).unwrap_or(40);
+    // Fail closed: without the kernel's count, try every bit the mask has;
+    // the kernel answers EINVAL past its last capability.
+    let last: u32 = fs::read_to_string("/proc/sys/kernel/cap_last_cap").ok().and_then(|n| n.trim().parse().ok()).unwrap_or(63);
     let keep = config.capabilities;
     let mut command = Command::new(AGENT_PATH);
     command
@@ -195,7 +197,12 @@ fn start_agent(config: &Config) -> io::Result<u32> {
             }
             for capability in (0..=last.min(63)).filter(|c| keep & (1 << c) == 0) {
                 if libc::prctl(libc::PR_CAPBSET_DROP, capability as libc::c_ulong, 0, 0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
+                    let error = io::Error::last_os_error();
+                    // Past the kernel's last capability: nothing more to drop.
+                    if error.raw_os_error() == Some(libc::EINVAL) {
+                        break;
+                    }
+                    return Err(error);
                 }
             }
             Ok(())
@@ -292,6 +299,9 @@ fn shutdown(signals: &libc::sigset_t) -> ! {
     let deadline = Instant::now() + Duration::from_secs(1);
     while Instant::now() < deadline && !all_gone() {
         wait(signals, Duration::from_millis(50));
+    }
+    if !all_gone() {
+        log!("processes remain after SIGKILL (uninterruptible sleep?); syncing and rebooting regardless");
     }
     rustix::fs::sync();
     if let Err(error) = reboot(RebootCommand::Restart) {
