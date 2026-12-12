@@ -581,6 +581,24 @@ mod tests {
     // Typed answers: a body that is not JSON, a missing field, an empty
     // string or a negative amount is one error naming the operation and
     // quoting nothing; 404 is absent to `find`. A typed body goes as JSON.
+    // A header the Api pins goes on every request; one of the same name a
+    // call passes replaces it for that call.
+    #[tokio::test]
+    async fn a_calls_header_replaces_a_pinned_one() {
+        let (api, script) = api(Auth::Bearer, vec![(200, vec![], "{}"), (200, vec![], "{}")]);
+        let api = api.header(HeaderName::from_static("x-version"), HeaderValue::from_static("pinned"));
+        let url = api.url(&["a"]).unwrap();
+        api.send(Method::GET, url.clone(), Body::None, &key(), true, &[]).await.unwrap();
+        let own = [(HeaderName::from_static("x-version"), HeaderValue::from_static("call"))];
+        api.send(Method::GET, url, Body::None, &key(), true, &own).await.unwrap();
+        let asked = script.asked.lock().unwrap();
+        assert_eq!(
+            (asked[0].headers()["x-version"].as_bytes(), asked[1].headers()["x-version"].as_bytes()),
+            (&b"pinned"[..], &b"call"[..])
+        );
+        assert_eq!(asked[1].headers().get_all("x-version").iter().count(), 1);
+    }
+
     #[tokio::test]
     async fn typed_answers_and_bodies() {
         let (api, script) = api(
