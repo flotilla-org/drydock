@@ -47,11 +47,15 @@ async fn run() -> Result<(), String> {
             connection: drydock::HostConnection::ExternalUnix { path },
         });
     }
+    #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
     let daemon = Daemon::start(Config::load(&config).await?, run, run.join("keys"), options).await?;
     daemon
-        .serve(&socket, async move {
+        .serve(&local::api_endpoint(&socket), async move {
+            #[cfg(unix)]
             tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
         })
         .await
         .map_err(|e| e.to_string())

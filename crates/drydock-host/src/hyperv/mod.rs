@@ -1,0 +1,185 @@
+//! Hyper-V translator: vessels as Linux VMs on this Windows host, each an
+//! HCS compute system (`computecore.dll`) booting drydock's kernel directly
+//! (`LinuxKernelDirect`), run by this account without elevation. Its drives,
+//! saved state and record live in a directory of the instance's cache: a
+//! read-only root, the differencing child of a VHDX base made once per image
+//! digest; a writable drive and a data drive, children of empty ext4
+//! templates made once per size. The guest has no network adapter: drydockd
+//! reaches the agent's vsock listener over a Hyper-V socket, and the guest's
+//! only way out is the agent's capture, carried over that same socket.
+//!
+//! State comes from HCS: what each operation's completion says, and the
+//! exit each compute system's callback reports. The only clocks are the
+//! per-operation timeouts the settings name.
+//!
+//! Compute systems made through HCS do not appear in `Get-VM` or Hyper-V
+//! Manager; `hcsdiag list` shows them.
+// Built on every host, so their tests run where CI does; only Windows calls them.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod document;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod host;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod vhdx;
+
+#[cfg(windows)]
+mod hcs;
+#[cfg(windows)]
+mod hvsock;
+#[cfg(windows)]
+mod provider;
+#[cfg(windows)]
+pub use provider::HyperVModule;
+
+use crate::{
+    kit::{GIB, MIB},
+    module::*,
+    vm::KernelSetting,
+};
+use drydock_protocol::*;
+use serde::Deserialize;
+use std::path::PathBuf;
+
+/// `cache` and `kernel` have no default: they name this host's files.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    /// Where bases, templates, VM drives, saved states and records live.
+    pub cache: Option<PathBuf>,
+    /// drydock's guest kernel as a bzImage, with its `.config` beside it.
+    pub kernel: Option<KernelSetting>,
+    /// An initial ramdisk, when the kernel wants one; drydock's needs none.
+    pub initrd: Option<PathBuf>,
+    /// mke2fs, 1.47.1 or later built with libarchive; a bare name is looked
+    /// up on PATH.
+    pub mke2fs: PathBuf,
+    /// How often drydockd lists VMs.
+    pub poll_seconds: u64,
+    /// The agent's vsock port in the guest, and so its Hyper-V service.
+    pub vsock_port: u32,
+    /// The size of each VM's writable drive, over the read-only root.
+    pub writable_bytes: u64,
+    /// The agent's open-file limit.
+    pub nofile: u64,
+    /// The most an image's layers, the tools image's included, may unpack to.
+    pub unpacked_bytes: u64,
+    /// How long creating and starting a compute system may take, restoring
+    /// a saved state included.
+    pub start_seconds: u64,
+    /// How long a pause or a resume may take.
+    pub pause_seconds: u64,
+    /// How long saving a paused VM's state may take.
+    pub save_seconds: u64,
+    /// How long terminating a compute system may take.
+    pub terminate_seconds: u64,
+    /// How long reading a compute system's properties, or listing compute
+    /// systems, may take.
+    pub query_seconds: u64,
+    /// How long a Hyper-V socket connect to the agent may take.
+    pub connect_seconds: u64,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            cache: None,
+            kernel: None,
+            initrd: None,
+            mke2fs: "mke2fs".into(),
+            poll_seconds: 5,
+            vsock_port: 1024,
+            writable_bytes: 4 * GIB,
+            nofile: 1 << 20,
+            unpacked_bytes: 64 * GIB,
+            start_seconds: 120,
+            pause_seconds: 30,
+            save_seconds: 300,
+            terminate_seconds: 60,
+            query_seconds: 30,
+            connect_seconds: 10,
+        }
+    }
+}
+
+fn settings_error(reason: impl std::fmt::Display) -> ProtocolError {
+    refused(format!(
+        "invalid Hyper-V settings ({reason}); for example settings = {{ cache = 'D:\\drydock', kernel = {{ path = 'D:\\kernels\\bzImage', sha256 = \"…\" }} }}"
+    ))
+}
+
+impl Settings {
+    /// An instance's settings: every key known, `cache` and `kernel` given,
+    /// paths absolute on this host, counts and timeouts positive.
+    pub fn parse(settings: &serde_json::Value) -> Result<Self> {
+        let parsed: Self = serde_json::from_value(settings.clone()).map_err(settings_error)?;
+        let (Some(cache), Some(kernel)) = (&parsed.cache, &parsed.kernel) else {
+            return Err(settings_error("cache and kernel are required"));
+        };
+        if ![cache, &kernel.path].into_iter().chain(&parsed.initrd).all(|p| p.is_absolute()) {
+            return Err(settings_error("cache, the kernel's path and initrd must be absolute"));
+        }
+        let positive = [
+            ("poll_seconds", parsed.poll_seconds),
+            ("writable_bytes", parsed.writable_bytes),
+            ("nofile", parsed.nofile),
+            ("unpacked_bytes", parsed.unpacked_bytes),
+            ("start_seconds", parsed.start_seconds),
+            ("pause_seconds", parsed.pause_seconds),
+            ("save_seconds", parsed.save_seconds),
+            ("terminate_seconds", parsed.terminate_seconds),
+            ("query_seconds", parsed.query_seconds),
+            ("connect_seconds", parsed.connect_seconds),
+        ];
+        if let Some((key, _)) = positive.iter().find(|(_, value)| *value == 0) {
+            return Err(settings_error(format!("{key} must be positive")));
+        }
+        if !parsed.writable_bytes.is_multiple_of(MIB) {
+            return Err(settings_error("writable_bytes must be whole MiB"));
+        }
+        // Port u32::MAX is VMADDR_PORT_ANY, which no listener binds as itself.
+        if parsed.vsock_port == u32::MAX {
+            return Err(settings_error("vsock_port 4294967295 is VMADDR_PORT_ANY"));
+        }
+        Ok(parsed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn root() -> &'static str {
+        if cfg!(windows) { "C:\\drydock" } else { "/srv/drydock" }
+    }
+    fn minimal() -> serde_json::Value {
+        json!({"cache": root(), "kernel": {"path": format!("{}{}bzImage", root(), std::path::MAIN_SEPARATOR), "sha256": "ab"}})
+    }
+
+    // An instance needs its cache and kernel, given as absolute paths, and
+    // takes every other key's default; an unknown key, a relative path, a
+    // zero count or timeout, a writable drive of part of a MiB, or the
+    // vsock wildcard port is refused, naming the key and showing an example.
+    #[test]
+    fn settings_are_parsed_with_defaults_and_refused_when_wrong() {
+        let parsed = Settings::parse(&minimal()).unwrap();
+        assert_eq!(parsed, Settings { cache: parsed.cache.clone(), kernel: parsed.kernel.clone(), ..Settings::default() });
+        let with = |key: &str, value: serde_json::Value| {
+            let mut settings = minimal();
+            settings[key] = value;
+            Settings::parse(&settings)
+        };
+        assert_eq!(with("save_seconds", json!(9)).unwrap().save_seconds, 9);
+        let refused = |result: Result<Settings>, words: &str| {
+            let reason = result.unwrap_err().to_string();
+            assert!(reason.contains(words) && reason.contains("for example"), "{reason}");
+        };
+        refused(Settings::parse(&json!({"cache": root()})), "cache and kernel are required");
+        refused(with("vcpus", json!(2)), "vcpus");
+        refused(with("cache", json!("relative")), "must be absolute");
+        refused(with("initrd", json!("initrd.img")), "must be absolute");
+        refused(with("pause_seconds", json!(0)), "pause_seconds must be positive");
+        refused(with("connect_seconds", json!(0)), "connect_seconds must be positive");
+        refused(with("writable_bytes", json!(MIB + 1)), "whole MiB");
+        refused(with("vsock_port", json!(u32::MAX)), "VMADDR_PORT_ANY");
+    }
+}

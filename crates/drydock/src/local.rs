@@ -1,8 +1,9 @@
 //! Local daemon startup and private directories shared by CLI and daemon.
 use crate::api::ProviderApi;
 use crate::client::Client;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -11,13 +12,48 @@ use std::{
 pub fn companion(name: &str, override_var: &str) -> Result<PathBuf, String> {
     rigging_process::resolve_sibling_binary(name, override_var, &rigging_process::ProcessEnvVars, std::env::current_exe, |p| p.is_file())
 }
+/// Create `path`, and refuse one that is not private to this user. Windows
+/// has no mode bits or owner uid to check: there the directory is only
+/// created, and the API's pipe, which only this account can open, protects it.
 pub fn private_dir(path: &Path) -> Result<(), String> {
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path).map_err(|e| e.to_string())?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path).map_err(|e| e.to_string())?;
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != rustix::process::geteuid().as_raw() {
+    if !meta.is_dir() || !private(&meta) {
         return Err("directory must be private and owned by this user".into());
     }
     Ok(())
+}
+/// Whether this user owns the entry and nobody else may use it. Always so on
+/// Windows, which has neither to check; see [`private_dir`].
+#[cfg(unix)]
+pub(crate) fn private(meta: &std::fs::Metadata) -> bool {
+    meta.mode() & 0o077 == 0 && meta.uid() == rustix::process::geteuid().as_raw()
+}
+#[cfg(not(unix))]
+pub(crate) fn private(_: &std::fs::Metadata) -> bool {
+    true
+}
+/// The Windows named pipe for `directory`, with `suffix` after its digest:
+/// `\\.\pipe\drydock-<first 16 hex digits of the path's SHA-256><suffix>`,
+/// so two drydockd instances' pipes never collide.
+pub fn pipe_name(directory: &Path, suffix: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(directory.as_os_str().as_encoded_bytes()));
+    PathBuf::from(format!(r"\\.\pipe\drydock-{}{suffix}", &digest[..16]))
+}
+/// The Local Endpoint `name` in `directory`: the socket `<name>.sock` there,
+/// or on Windows the pipe [`pipe_name`] gives it.
+pub fn endpoint(directory: &Path, name: &str) -> PathBuf {
+    if cfg!(unix) { directory.join(format!("{name}.sock")) } else { pipe_name(directory, &format!("-{name}")) }
+}
+/// Where drydockd serves its API for `socket`: the socket itself, or on
+/// Windows the pipe [`pipe_name`] gives its run directory.
+pub fn api_endpoint(socket: &Path) -> PathBuf {
+    if cfg!(unix) { socket.to_owned() } else { pipe_name(socket.parent().unwrap_or(Path::new("")), "") }
 }
 /// drydockd's own lock. It doesn't end in `.lock`, so no socket's server lock
 /// (`<socket>.lock`, taken by the server at bind) can be the same file.
@@ -29,17 +65,13 @@ pub fn socket_lock_path(socket: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 pub fn lock(path: &Path) -> Result<std::fs::File, String> {
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let f = options.open(path).map_err(|e| e.to_string())?;
     let meta = f.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+    if !meta.is_file() || !private(&meta) {
         return Err("unsafe lock file".into());
     }
     Ok(f)
@@ -49,7 +81,7 @@ pub fn lock(path: &Path) -> Result<std::fs::File, String> {
 fn rotate_log(path: &Path) -> Result<std::fs::File, String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            if !meta.is_file() || meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            if !meta.is_file() || !private(&meta) {
                 return Err("unsafe daemon log".into());
             }
             let mut previous = path.as_os_str().to_os_string();
@@ -59,18 +91,17 @@ fn rotate_log(path: &Path) -> Result<std::fs::File, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| e.to_string())
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    options.open(path).map_err(|e| e.to_string())
 }
 /// Serialize startup, recheck under the lock, and detach only a ready daemon.
 /// Reusing an existing daemon never reads the client-side config file.
 pub async fn connect(config: &Path, socket: &Path) -> Result<Client, String> {
-    let client = Client::local(socket).map_err(|e| e.to_string())?;
+    let endpoint = api_endpoint(socket);
+    let client = Client::local(&endpoint).map_err(|e| e.to_string())?;
     if client.hello().await.is_ok() {
         return Ok(client);
     }
@@ -95,22 +126,20 @@ pub async fn connect(config: &Path, socket: &Path) -> Result<Client, String> {
         return Ok(client);
     }
     // Never replace a live but incompatible/unhealthy endpoint.
-    if tokio::net::UnixStream::connect(socket).await.is_ok() {
+    if rigging_stream::local::connect(&endpoint).await.is_ok() {
         return Err("daemon socket is live but does not serve a compatible API".into());
     }
     let log = rotate_log(&parent.join("drydock.log"))?;
     let daemon = companion("drydockd", "DRYDOCK_DAEMON_BIN")?;
-    let mut child = tokio::process::Command::new(daemon)
-        .arg("--config")
-        .arg(config)
-        .arg("--socket")
-        .arg(socket)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log)
-        .process_group(0)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let mut command = tokio::process::Command::new(daemon);
+    command.arg("--config").arg(config).arg("--socket").arg(socket).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+    #[cfg(unix)]
+    command.process_group(0);
+    // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: a hidden console of its own
+    // (its hosts share it), and no Ctrl-C from the client's.
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000 | 0x0000_0200);
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
     loop {
         if client.hello().await.is_ok() {
             // Child drop must leave the daemon alive after the client exits.
@@ -130,6 +159,20 @@ pub async fn connect(config: &Path, socket: &Path) -> Result<Client, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Each run directory has pipes of its own; a suffix names one of them.
+    #[test]
+    fn pipe_names_follow_the_run_directory() {
+        let first = pipe_name(Path::new("/run/a"), "");
+        assert!(
+            first
+                .to_str()
+                .unwrap()
+                .strip_prefix(r"\\.\pipe\drydock-")
+                .is_some_and(|d| d.len() == 16 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+        );
+        assert_ne!(first, pipe_name(Path::new("/run/b"), ""));
+        assert_eq!(pipe_name(Path::new("/run/a"), "-host-rust"), PathBuf::from(format!("{}-host-rust", first.display())));
+    }
     // Distinct socket overrides must be independently ownable, even when only
     // their extensions differ. Check real OS lock admission, not a path string.
     #[test]

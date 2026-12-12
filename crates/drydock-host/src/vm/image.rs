@@ -66,7 +66,7 @@ pub async fn pull(
 async fn pull_layer(registry: &Registry, repository: &str, layer: &Descriptor, tar: &Path, budget: u64) -> Result<u64> {
     let gzip = GZIP_LAYERS.contains(&layer.media_type.as_str());
     if !gzip && layer.media_type != PLAIN_LAYER {
-        return Err(refused(format!("the Firecracker module reads gzip and plain tar layers, not {}", layer.media_type)));
+        return Err(refused(format!("drydock reads gzip and plain tar layers, not {}", layer.media_type)));
     }
     let pulled = tar.with_extension("pulled");
     let mut file = BufWriter::new(File::create(&pulled).map_err(|e| internal("cannot store a layer", e))?);

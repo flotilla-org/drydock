@@ -14,6 +14,8 @@ async fn main() -> std::io::Result<()> {
     registry.insert("e2b".into(), std::sync::Arc::new(drydock_host::e2b::E2bModule::new()));
     #[cfg(target_os = "linux")]
     registry.insert("firecracker".into(), std::sync::Arc::new(drydock_host::firecracker::FirecrackerModule));
+    #[cfg(windows)]
+    registry.insert("hyperv".into(), std::sync::Arc::new(drydock_host::hyperv::HyperVModule));
     #[cfg(unix)]
     registry.insert("local".into(), std::sync::Arc::new(drydock_host::local::LocalModule));
     registry.insert("runtime".into(), std::sync::Arc::new(drydock_host::runtime::RuntimeModule));

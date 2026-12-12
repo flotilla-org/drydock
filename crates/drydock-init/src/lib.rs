@@ -21,8 +21,9 @@ pub const AGENT_SOCKET: &str = "/run/drydock/agent.sock";
 pub const MOUNT_DIRECTORIES: [&str; 5] =
     ["/opt/drydock/mnt", "/opt/drydock/mnt/lower", "/opt/drydock/mnt/upper", "/opt/drydock/mnt/root", "/opt/drydock/mnt/data"];
 
-/// Firecracker's limit on the whole kernel command line, the parameters it
-/// appends included (`CMDLINE_MAX_SIZE` in its x86_64 `layout.rs`).
+/// The limit on the whole kernel command line: Firecracker's, the parameters
+/// it appends included (`CMDLINE_MAX_SIZE` in its x86_64 `layout.rs`), and
+/// the x86 kernel's own (`COMMAND_LINE_SIZE`), which bounds Hyper-V's.
 pub const COMMAND_LINE_LIMIT: usize = 2048;
 /// What Firecracker appends on x86_64: `root=/dev/vda ro` for the root
 /// drive, `pci=off` without PCI, and one
@@ -46,6 +47,41 @@ pub fn firecracker_appends(devices: usize) -> usize {
 /// guest would stay behind by the time it was suspended.
 const BOOT_PARAMETERS: &str = "console=ttyS0 reboot=k panic=1 nomodule i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce \
      dummy.numdummies=0 clocksource=kvm-clock ro";
+/// The kernel parameters a Hyper-V guest boots with, where nothing is
+/// appended: the serial console on COM1, quiet, since every byte on the
+/// emulated UART slows the boot; `panic=1`, so a panic resets the VM, which
+/// the compute system's `StopOnReset` turns into its end. The root is the
+/// read-only base, the first disk on the VM's SCSI controller; LUNs are
+/// scanned in order (`scsi_mod.scan=sync`), so the writable and data drives
+/// are the second and third, and `rootwait` waits for VMBus to offer them.
+const HYPERV_BOOT_PARAMETERS: &str = "console=ttyS0 quiet panic=1 nomodule dummy.numdummies=0 root=/dev/sda rootwait scsi_mod.scan=sync ro";
+
+/// The hypervisor a guest boots under, which decides the kernel parameters
+/// beside the init's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boot {
+    /// Firecracker, with `devices` virtio devices: it appends parameters of
+    /// its own.
+    Firecracker { devices: usize },
+    /// A Hyper-V compute system booting the kernel directly
+    /// (`LinuxKernelDirect`): the line is passed as it is.
+    HyperV,
+}
+impl Boot {
+    fn parameters(self) -> &'static str {
+        match self {
+            Self::Firecracker { .. } => BOOT_PARAMETERS,
+            Self::HyperV => HYPERV_BOOT_PARAMETERS,
+        }
+    }
+    /// What the hypervisor appends to the line.
+    fn appends(self) -> usize {
+        match self {
+            Self::Firecracker { devices } => firecracker_appends(devices),
+            Self::HyperV => 0,
+        }
+    }
+}
 
 /// One directory of the data drive mounted at a guest path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +126,7 @@ pub enum ConfigError {
     Unknown(String),
     Missing(&'static str),
     Repeated(&'static str),
-    /// The whole command line, with what Firecracker appends, exceeds its limit.
+    /// The whole command line, with what the hypervisor appends, exceeds its limit.
     TooLong {
         length: usize,
         limit: usize,
@@ -104,7 +140,7 @@ impl fmt::Display for ConfigError {
             Self::Missing(key) => write!(f, "drydock.{key} is missing"),
             Self::Repeated(key) => write!(f, "drydock.{key} is given twice"),
             Self::TooLong { length, limit } => {
-                write!(f, "the kernel command line would be {length} bytes with what Firecracker appends; its limit is {limit}")
+                write!(f, "the kernel command line would be {length} bytes with what the hypervisor appends; its limit is {limit}")
             }
         }
     }
@@ -226,12 +262,11 @@ impl Config {
         Ok(config)
     }
 
-    /// The kernel command line booting this guest with `devices` virtio
-    /// devices, refused when it and what Firecracker appends would exceed
-    /// Firecracker's limit.
-    pub fn command_line(&self, devices: usize) -> Result<String, ConfigError> {
-        let line = format!("{BOOT_PARAMETERS} init={INIT_PATH} {}", self.encode()?);
-        let length = line.len() + firecracker_appends(devices);
+    /// The kernel command line booting this guest under `boot`, refused
+    /// when it and what the hypervisor appends would exceed the limit.
+    pub fn command_line(&self, boot: Boot) -> Result<String, ConfigError> {
+        let line = format!("{} init={INIT_PATH} {}", boot.parameters(), self.encode()?);
+        let length = line.len() + boot.appends();
         if length > COMMAND_LINE_LIMIT {
             return Err(ConfigError::TooLong { length, limit: COMMAND_LINE_LIMIT });
         }
@@ -331,13 +366,18 @@ mod tests {
         }
     }
 
-    // The command line is refused exactly when it and what Firecracker appends
-    // exceed 2048 bytes; an accepted one carries the configuration whole. The
-    // configuration is built to a drawn length: one byte either side of the
-    // limit, the limit itself, or well clear of it.
+    // The command line is refused exactly when it and what the hypervisor
+    // appends exceed 2048 bytes; an accepted one carries the configuration
+    // whole. The configuration is built to a drawn length: one byte either
+    // side of the limit, the limit itself, or well clear of it, under
+    // Firecracker with a drawn device count or under Hyper-V.
     #[hegel::test]
-    fn command_lines_are_held_to_firecrackers_limit(tc: hegel::TestCase) {
-        let devices = tc.draw(gs::integers::<usize>().min_value(0).max_value(8));
+    fn command_lines_are_held_to_the_limit(tc: hegel::TestCase) {
+        let boot = if tc.draw(gs::booleans()) {
+            Boot::Firecracker { devices: tc.draw(gs::integers::<usize>().min_value(0).max_value(8)) }
+        } else {
+            Boot::HyperV
+        };
         let target = COMMAND_LINE_LIMIT.checked_add_signed(tc.draw(gs::sampled_from(vec![-300, -1, 0, 1, 300]))).unwrap();
         let config = |binds: usize, hostname: usize| Config {
             hostname: "h".repeat(hostname),
@@ -349,9 +389,8 @@ mod tests {
             nofile: 1 << 20,
             capabilities: u64::MAX >> 23,
         };
-        let length = |config: &Config| {
-            format!("{BOOT_PARAMETERS} init={INIT_PATH} {}", config.encode().unwrap()).len() + firecracker_appends(devices)
-        };
+        let length =
+            |config: &Config| format!("{} init={INIT_PATH} {}", boot.parameters(), config.encode().unwrap()).len() + boot.appends();
         // Binds fill to within one bind of the target; the hostname, up to
         // 64 bytes, makes up the rest.
         let mut binds = 0;
@@ -361,7 +400,7 @@ mod tests {
         let config = config(binds, target - length(&config(binds, 1)) + 1);
         let length = length(&config);
         assert_eq!(length, target);
-        match config.command_line(devices) {
+        match config.command_line(boot) {
             Ok(line) => {
                 assert!(length <= COMMAND_LINE_LIMIT);
                 assert!(line.contains(&format!("init={INIT_PATH}")));
@@ -392,7 +431,7 @@ mod tests {
     // configuration from the line that says so.
     #[test]
     fn guests_boot_on_kvm_clock() {
-        let line = example().command_line(5).unwrap();
+        let line = example().command_line(Boot::Firecracker { devices: 5 }).unwrap();
         assert!(line.split_ascii_whitespace().any(|parameter| parameter == "clocksource=kvm-clock"), "{line}");
         assert_eq!(Config::decode(&line), Ok(example()));
     }
