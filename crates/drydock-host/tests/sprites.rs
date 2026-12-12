@@ -64,6 +64,8 @@ struct Vendor {
     suspend_falls_back: Option<String>,
     /// When set, a start of a suspended Sprite boots it and says this reason.
     start_boots: Option<String>,
+    /// When set, reading this Sprite's network rules is a 503.
+    policy_unavailable: Option<String>,
     clock: i64,
 }
 type Shared = Arc<Mutex<Vendor>>;
@@ -205,6 +207,9 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
         (_, ["v1", "sprites", name, rest @ ..]) if !v.sprites.contains_key(*name) => {
             let _ = rest;
             refusal(StatusCode::NOT_FOUND, "sprite_not_found", "no such Sprite")
+        }
+        ("GET", ["v1", "sprites", name, "policy", "network"]) if v.policy_unavailable.as_deref() == Some(*name) => {
+            refusal(StatusCode::SERVICE_UNAVAILABLE, "control_plane_unavailable", "try again")
         }
         ("GET", ["v1", "sprites", name, "policy", "network"]) => axum::Json(json!({"rules": v.sprites[*name].rules})).into_response(),
         ("POST", ["v1", "sprites", name, "policy", "network"]) => {
@@ -518,6 +523,17 @@ async fn list_reads_every_page_and_tags_only_the_instances_sprites() {
         assert_eq!(row, &h.provider.inspect(&row.id, &key()).await.unwrap());
     }
     assert_eq!(rows.iter().filter(|r| r.egress == Enforcement::Enforced).count(), 1);
+}
+
+// A Sprite whose rules cannot be read fails the list, rather than report it
+// with egress it may not have; drydockd keeps what it holds.
+#[tokio::test]
+async fn a_list_whose_rules_cannot_be_read_fails() {
+    let h = sprites("shared_account").await;
+    let row = h.provision("a", deny(&["pypi.org"])).await;
+    h.provision("b", EgressRequest::Open).await;
+    h.vendor.lock().unwrap().policy_unavailable = Some(row.id);
+    assert!(matches!(h.provider.list(&key()).await, Err(ProtocolError::Unavailable { .. })));
 }
 
 // On an owned account nothing is tagged, though the label is still read.
