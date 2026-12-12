@@ -1306,15 +1306,60 @@ mod feed {
     }
 
     // A line the module cannot deliver (a vendor's error line among them) is
-    // lost from the stream, so the feed is opened again, and listed after.
+    // lost from the stream, so the feed is opened again, and listed after,
+    // a second later and then twice as long each time: an error line after
+    // every open does not reset the pauses. A stream that has stayed open a
+    // minute and delivers is working, and starts them again.
     #[tokio::test(start_paused = true)]
-    async fn an_undeliverable_line_opens_the_feed_again() {
+    async fn an_undeliverable_line_opens_the_feed_again_with_growing_pauses() {
+        let (_, configured, mut h) = fed(None, true).await;
+        configured.unwrap();
+        h.host.credential("a", Secret::new("token")).await.unwrap();
+        let mut opened = vec![];
+        let mut streams = vec![];
+        for n in 0..4 {
+            assert_eq!(h.next().await, "open");
+            opened.push(tokio::time::Instant::now());
+            assert_eq!(h.next().await, "list");
+            let mut stream = h.streams.recv().await.unwrap();
+            if n == 2 {
+                tokio::time::sleep(std::time::Duration::from_secs(61)).await;
+                stream.write_all(b"{\"id\":\"x\",\"state\":\"running\"}\n").await.unwrap();
+            }
+            stream.write_all(b"{\"error\":\"feed failed\"}\n").await.unwrap();
+            streams.push(stream);
+        }
+        let pauses: Vec<_> = opened.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(pauses, [1, 2, 61 + 1]);
+    }
+
+    // A line longer than the feed may send ends the stream: it is opened
+    // again, and listed after.
+    #[tokio::test(start_paused = true)]
+    async fn a_line_too_long_opens_the_feed_again() {
         let (_, configured, mut h) = fed(None, true).await;
         configured.unwrap();
         h.host.credential("a", Secret::new("token")).await.unwrap();
         assert_eq!((h.next().await, h.next().await), ("open", "list"));
         let mut stream = h.streams.recv().await.unwrap();
-        stream.write_all(b"{\"error\":\"feed failed\"}\n").await.unwrap();
+        let writer = tokio::spawn(async move {
+            let _ = stream.write_all(&vec![b'x'; (1 << 20) + 1]).await;
+            stream
+        });
+        assert_eq!((h.next().await, h.next().await), ("open", "list"));
+        drop(writer);
+    }
+
+    // A new credential opens the feed again at once, and lists only once it
+    // is open.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_credential_opens_the_feed_again_before_it_lists() {
+        let (_, configured, mut h) = fed(None, true).await;
+        configured.unwrap();
+        h.host.credential("a", Secret::new("token")).await.unwrap();
+        assert_eq!((h.next().await, h.next().await), ("open", "list"));
+        let _first = h.streams.recv().await.unwrap();
+        h.host.credential("a", Secret::new("rotated")).await.unwrap();
         assert_eq!((h.next().await, h.next().await), ("open", "list"));
     }
 

@@ -214,7 +214,8 @@ impl Api {
         self.retry_after = retry_after;
         self
     }
-    /// A header the vendor wants on every request, as a version it pins.
+    /// A header the vendor wants on every request, as a version it pins. A
+    /// header of the same name a call passes replaces it for that call.
     pub fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.headers.push((name, value));
         self
