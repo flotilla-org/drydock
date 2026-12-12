@@ -47,7 +47,9 @@ const AGENT: &str = "/opt/drydock/drydock-agent";
 const BETA: &str = "sprites-api-beta";
 /// A list page: Sprites takes at most 500.
 const PAGE: usize = 500;
-/// How many Sprites' network rules a list reads at once.
+/// How many Sprites' network rules a list reads at once. Each list, made at
+/// every opening of the feed, reads one per Sprite of the instance's own
+/// (see [`Sprites::list`]).
 const POLICY_READS: usize = 8;
 /// Sprites writes a heartbeat to a changefeed every 15 seconds.
 const HEARTBEAT_MS: u64 = 15_000;
