@@ -9,9 +9,12 @@
 //!
 //! Sprites are keyed by name alone: a get by id is 404. So the name the
 //! module gives a Sprite is its environment id, made from the instance and
-//! the label (see [`sprite_name`]). Sprites refuses a second create of a name
-//! (409, with no idempotency key), so a second provision of a label finds the
-//! first Sprite. Sprites' labels take only a few characters (see
+//! the label (see [`sprite_name`]). Sprites refuses a create of a name it
+//! already holds (409, with no idempotency key), so a later provision of a
+//! label finds the first Sprite. Two creates of one name sent together both
+//! answer 201 (measured live on 2026-12-12), so a create's answer does not
+//! say which call made the Sprite, and the module declares no exclusive
+//! label: drydockd holds one provision of a label at a time. Sprites' labels take only a few characters (see
 //! [`label`]), so the module keeps `flotilla.label:<label>`, and on a shared
 //! account `drydock.provider:<instance>`, each value encoded, among them, and
 //! reads them back as tags. Sprites' list ignores a label
@@ -545,7 +548,8 @@ impl Sprites {
     /// documentation says): that is another provision of the label, doing
     /// the same steps, which starts the Sprite. This one then reports it
     /// starting, and drydockd's wait for it to run is the wait; the module
-    /// does not retry.
+    /// does not retry. One drydockd holds one provision of a label at a
+    /// time, so this covers provisions from drydockds sharing an account.
     async fn launch(&self, name: &str, rules: Option<&[Value]>, c: &Credentials) -> Result<Environment> {
         if let Some(rules) = rules {
             let url = self.sprite_url(name, &["policy", "network"])?;
@@ -668,8 +672,6 @@ impl Provider for Sprites {
             // A stopped row says what it kept (see [`STATES`]).
             stop_keeps: vec![Kept::Memory, Kept::Disk],
             bootstrap: BootstrapRoute::Upload,
-            // A provision of a label names the Sprite already made for it.
-            exclusive_label: true,
             // Sprites pulls linux/amd64 only.
             platforms: vec![Platform::new("linux", "amd64")],
             // A public image by digest; private registry login is untested.
@@ -680,8 +682,9 @@ impl Provider for Sprites {
                 tools_layer: ToolsLayer::Upload,
             }],
             // Sprites resumes by name alone. Nothing else is guaranteed: a
-            // create answers before the Sprite runs, a second one is refused,
-            // and list reaches the whole organization.
+            // create answers before the Sprite runs, two creates of a name
+            // sent together both answer 201, and list reaches the whole
+            // organization.
             semantics: Semantics { token_is_id: true, ..Semantics::default() },
             // No transparent_proxy route: the agent captures egress with
             // nftables `redirect`, which the Sprites kernel lacks (`dnat to
@@ -868,8 +871,9 @@ impl Sprites {
     /// has never started (Sprites leaves `last_start` on every start) is
     /// another provision's launch, in flight or cut short: this provision
     /// does its remaining steps too, as [`Sprites::launch`] does them, so
-    /// concurrent provisions of a label converge on the one Sprite, and one
-    /// cut short before its rules is never started without them. One with
+    /// provisions of a label from drydockds sharing an account converge on
+    /// the one Sprite, and one cut short before its rules is never started
+    /// without them. One with
     /// rules where none were asked for is not the one asked for, nor is one
     /// that has started without the rules asked for: exec would start it
     /// with open egress.
