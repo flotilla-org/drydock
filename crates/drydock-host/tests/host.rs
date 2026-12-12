@@ -13,7 +13,7 @@ async fn serve(host: drydock_host::Host) -> (tempfile::TempDir, Client) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = dir.path().join("host.sock");
-    let client = Client::unix(&socket).unwrap();
+    let client = Client::local(&socket).unwrap();
     tokio::spawn(async move { host.serve_unix(socket, std::future::pending()).await.unwrap() });
     wait_for_host(&client).await;
     (dir, client)
@@ -108,7 +108,7 @@ async fn binary_sigterm_drains_and_removes_socket() {
     let socket = dir.path().join("host.sock");
     let mut child =
         tokio::process::Command::new(env!("CARGO_BIN_EXE_drydock-host")).arg("--unix").arg(&socket).kill_on_drop(true).spawn().unwrap();
-    let client = Client::unix(&socket).unwrap();
+    let client = Client::local(&socket).unwrap();
     wait_for_host(&client).await;
     client.configure(ConfigUpdate::Replace(configuration(serde_json::json!({"providers":{"a":{"module":"reference"}}})))).await.unwrap();
     let prepared = client.prepare("a", &preparation()).await.unwrap();
@@ -324,7 +324,7 @@ async fn external_host_restart_reconfigures_it() {
     assert_eq!(managed.client.prepare("a", &preparation()).await.unwrap().provider, "a");
     stop.send(()).unwrap();
     server.await.unwrap();
-    let raw = Client::unix(&socket).unwrap();
+    let raw = Client::local(&socket).unwrap();
     let host = drydock_host::Host::new(drydock_host::reference::registry());
     let server = tokio::spawn(async move {
         host.serve_unix(socket, std::future::pending()).await.unwrap();

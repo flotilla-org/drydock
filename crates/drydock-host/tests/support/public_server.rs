@@ -15,7 +15,7 @@ pub async fn serve_unix(
 }
 pub async fn client(runtime: Runtime, path: std::path::PathBuf) -> drydock::client::Client {
     use drydock::api::ProviderApi;
-    let client = drydock::client::Client::unix(&path).unwrap();
+    let client = drydock::client::Client::local(&path).unwrap();
     tokio::spawn(serve_unix(runtime, path, std::future::pending()));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while client.hello().await.is_err() {

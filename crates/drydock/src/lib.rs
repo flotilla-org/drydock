@@ -333,9 +333,9 @@ impl Supervisor {
                 if tokio::net::UnixStream::connect(&socket).await.is_ok() {
                     return Err(client::Error::InvalidRequest(format!("host socket {} is already served", socket.display())));
                 }
-                Client::unix(&socket)?
+                Client::local(&socket)?
             }
-            HostConnection::ExternalUnix { path } => Client::unix(path)?,
+            HostConnection::ExternalUnix { path } => Client::local(path)?,
             HostConnection::External { url, token_file } => Client::external(url, read_bearer_token(token_file).await?)?,
         };
         let client = client.with_request_timeout(self.request_timeout);
@@ -629,7 +629,7 @@ mod tests {
             let (_sender, status) = watch::channel(HostStatus::new(readiness.clone(), 0));
             let mut handle = HostHandle {
                 client: runtime::Runtime::new(Default::default()),
-                host: Client::unix(Path::new("/nonexistent")).unwrap(),
+                host: Client::local(Path::new("/nonexistent")).unwrap(),
                 status,
                 instances: vec![],
                 carried: Default::default(),

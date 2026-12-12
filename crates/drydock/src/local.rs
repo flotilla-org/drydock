@@ -70,7 +70,7 @@ fn rotate_log(path: &Path) -> Result<std::fs::File, String> {
 /// Serialize startup, recheck under the lock, and detach only a ready daemon.
 /// Reusing an existing daemon never reads the client-side config file.
 pub async fn connect(config: &Path, socket: &Path) -> Result<Client, String> {
-    let client = Client::unix(socket).map_err(|e| e.to_string())?;
+    let client = Client::local(socket).map_err(|e| e.to_string())?;
     if client.hello().await.is_ok() {
         return Ok(client);
     }

@@ -19,7 +19,7 @@ async fn reference(dir: &Path) -> (std::path::PathBuf, tokio::task::JoinHandle<(
         drydock_host::Host::new(drydock_host::reference::registry()).serve_unix(socket, std::future::pending()).await.unwrap();
     });
     for _ in 0..200 {
-        if Client::unix(&path).unwrap().hello().await.is_ok() {
+        if Client::local(&path).unwrap().hello().await.is_ok() {
             return (path, task);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -99,7 +99,7 @@ async fn validate_reports_each_provider_without_a_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let (host, task) = reference(dir.path()).await;
     // A provider the host already serves, which validating must leave alone.
-    let live = Client::unix(&host).unwrap();
+    let live = Client::local(&host).unwrap();
     let patch = serde_json::json!({ "providers": { "live": { "module": "reference", "settings": { "owned": true } } } });
     live.configure(drydock::api::ConfigUpdate::MergePatch(patch)).await.unwrap();
     let validate = |text: String| {

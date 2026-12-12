@@ -60,6 +60,9 @@ impl Endpoint {
     pub fn new(vendor: Vendor, endpoint: &str, tls: Option<&TlsFiles>) -> Result<Self> {
         let invalid = || refused(format!("{vendor} endpoint must be unix:// and an absolute path, or tcp://host:port with tls files"));
         if let Some(path) = endpoint.strip_prefix("unix://") {
+            if !cfg!(unix) {
+                return Err(refused(format!("{vendor} reaches a unix:// endpoint only on a Unix host")));
+            }
             if !path.starts_with('/') {
                 return Err(invalid());
             }
@@ -88,7 +91,11 @@ impl Endpoint {
     }
     async fn connect(&self) -> io::Result<ByteStream> {
         match &self.address {
+            #[cfg(unix)]
             Address::Unix(path) => Ok(Box::new(tokio::net::UnixStream::connect(path).await?)),
+            // `new` makes no Unix address on any other host.
+            #[cfg(not(unix))]
+            Address::Unix(path) => Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} is a Unix socket", path.display()))),
             Address::Tls { host, port, config } => {
                 let tcp = tokio::net::TcpStream::connect((host.as_str(), *port)).await?;
                 tcp.set_nodelay(true)?;

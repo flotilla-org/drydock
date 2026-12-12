@@ -40,7 +40,7 @@ async fn reference(dir: &std::path::Path) -> (std::path::PathBuf, tokio::task::J
         drydock_host::Host::new(drydock_host::reference::registry()).serve_unix(socket, std::future::pending()).await.unwrap();
     });
     for _ in 0..200 {
-        if Client::unix(&path).unwrap().hello().await.is_ok() {
+        if Client::local(&path).unwrap().hello().await.is_ok() {
             return (path, task);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -127,7 +127,7 @@ async fn cli_starts_reuses_and_observes_between_calls() {
     let pids = std::fs::read_to_string(&pid).unwrap();
     assert_eq!(pids.lines().count(), 1);
     let _cleanup = KillDaemon { socket: socket.clone(), pid: pids.trim().parse().unwrap() };
-    let client = Client::unix(&socket).unwrap();
+    let client = Client::local(&socket).unwrap();
     let mut records = client.observe(None).await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(2), records.next()).await.unwrap().unwrap().unwrap();
     assert!(matches!(first, ObserveRecord::Snapshot { .. }));
@@ -157,7 +157,7 @@ async fn cli_starts_reuses_and_observes_between_calls() {
     assert_eq!(request.egress, EgressRequest::Open);
     // Change provider state directly while no CLI process is running. The host
     // server poller, rather than a CLI read, must emit the stopped transition.
-    let upstream = Client::unix(host).unwrap().credentialed(Some(Secret::new("test-token")));
+    let upstream = Client::local(host).unwrap().credentialed(Some(Secret::new("test-token")));
     let resume = upstream.suspend("demo", &environment.id).await.unwrap();
     let event = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -212,7 +212,7 @@ async fn routing_environment(daemon: &Daemon, socket: &std::path::Path) -> Envir
     if drydock::launch::build_tools_digest().is_ok() {
         return daemon.launch("demo", &drydock::launch::LaunchOptions::default()).await.unwrap();
     }
-    let host = Client::unix(socket).unwrap();
+    let host = Client::local(socket).unwrap();
     let size = Size { cpus: 1., memory_bytes: 1024, disk_bytes: None };
     let prepared = host
         .prepare(
@@ -277,7 +277,7 @@ async fn daemon_routes_provider_api_and_streams() {
         .await
         .unwrap();
     });
-    let client = Client::unix(path).unwrap();
+    let client = Client::local(path).unwrap();
     for _ in 0..200 {
         if client.hello().await.is_ok() {
             break;
@@ -315,7 +315,7 @@ async fn daemon_routes_provider_api_and_streams() {
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
     drop(daemon);
-    assert!(Client::unix(socket).unwrap().hello().await.is_ok());
+    assert!(Client::local(socket).unwrap().hello().await.is_ok());
     task.abort();
 }
 
@@ -439,7 +439,7 @@ settings={{fault={{kind="internal",reason="HTTP 400 vendor validation",provider_
     let server = tokio::spawn(async move {
         daemon.serve(&path, std::future::pending()).await.unwrap();
     });
-    let client = Client::unix(&socket).unwrap();
+    let client = Client::local(&socket).unwrap();
     for _ in 0..200 {
         if client.hello().await.is_ok() {
             break;
@@ -537,7 +537,7 @@ async fn launch_waits_for_agent_hello_only_when_declared() {
     )
     .await
     .unwrap();
-    let host = Client::unix(&socket).unwrap();
+    let host = Client::local(&socket).unwrap();
     let providers = host.providers().await.unwrap();
     let declares = |name: &str| providers.iter().find(|p| p.provider == name).unwrap().capabilities.agent;
     assert_eq!((declares("plain"), declares("agent")), (false, true));
@@ -685,7 +685,7 @@ async fn typed_discovery_parity_and_recovery() {
     let (first, first_task, phase) = advertised_host(dir.path(), "first", false).await;
     let (second, second_task, _) = advertised_host(dir.path(), "second", false).await;
     let (bad, bad_task, _) = advertised_host(dir.path(), "bad", true).await;
-    let incompatible: Arc<dyn ProviderApi> = Arc::new(Client::unix(&bad).unwrap());
+    let incompatible: Arc<dyn ProviderApi> = Arc::new(Client::local(&bad).unwrap());
     assert!(matches!(incompatible.hello().await, Err(drydock::client::Error::VersionMismatch)));
     let token = dir.path().join("token");
     let recovery = dir.path().join("recover");
@@ -706,7 +706,7 @@ async fn typed_discovery_parity_and_recovery() {
     let server = tokio::spawn(async move {
         d.serve(&bind, std::future::pending()).await.unwrap();
     });
-    let client = Client::unix(&socket).unwrap();
+    let client = Client::local(&socket).unwrap();
     for _ in 0..200 {
         if client.hello().await.is_ok() {
             break;
