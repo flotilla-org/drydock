@@ -247,6 +247,7 @@ impl Provider for Reference {
             quota: Some(self),
             files: None,
             push_access: None,
+            feed: None,
             events: None,
             streams: None,
             mounts: self.capabilities().attaches_running().then_some(self),
