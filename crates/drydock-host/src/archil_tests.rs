@@ -433,27 +433,33 @@ async fn prepare_names_the_digest_and_calls_nothing() {
     assert!(archil.asked().is_empty());
 }
 
-// Provision is one create: the image by digest, the size, the label and the
-// owner tag as labels, the idle pause off. Its answer is the pending row.
+// Provision is one create: the image by digest, the size, the label
+// (encoded into Archil's label characters) and the owner tag as labels, the
+// idle pause off. Its answer is the pending row, with the policy Archil
+// then states it holds, read back as inspect reads it; the label reads back
+// as it was given.
 #[tokio::test]
-async fn provision_is_one_create() {
+async fn provision_creates_then_reads_the_policy_back() {
     let archil = Arc::new(ControlPlane::default());
     let provider = provider(&archil).await;
-    let created = provider.provision(provision_request("crew-1", EgressRequest::Open), &credentials()).await.unwrap();
+    let created = provider.provision(provision_request("check/archil #1", EgressRequest::Open), &credentials()).await.unwrap();
     let Provisioned::Created(environment) = created else { panic!("not created") };
-    assert_eq!(environment.label.as_deref(), Some("crew-1"));
+    assert_eq!(environment.label.as_deref(), Some("check/archil #1"));
     assert_eq!(environment.state, kit::starting());
     assert_eq!(environment.granted_size, Some(size(2.0, 1024)));
+    assert_eq!(environment.egress, Enforcement::Advisory);
+    assert!(environment.egress_policy.is_some());
     let body = archil.state.lock().unwrap().created[0].clone();
     assert_eq!(
         body,
         json!({"base_image": format!("ghcr.io/acme/tool@sha256:{}", "a".repeat(64)), "vcpu_count": 2, "mem_size_mib": 1024,
-            "labels": {"flotilla.label": "crew-1", "drydock.provider": "lab"}, "idle_ttl_seconds": 0})
+            "labels": {"flotilla.label": "check_2farchil_20_231", "drydock.provider": "lab"}, "idle_ttl_seconds": 0})
     );
-    assert_eq!(archil.asked(), ["POST /api/sandboxes"]);
-    // Archil's labels hold what a label value holds; another label is refused, not cut.
+    let id = &environment.id;
+    assert_eq!(archil.asked(), ["POST /api/sandboxes".to_owned(), format!("GET /api/sandboxes/{id}/network")]);
+    // Archil's 63 characters count the encoded label: a longer one is refused, not cut.
     assert!(matches!(
-        provider.provision(provision_request("crew/1", EgressRequest::Open), &credentials()).await,
+        provider.provision(provision_request(&"/".repeat(22), EgressRequest::Open), &credentials()).await,
         Err(ProvisionFailure { .. })
     ));
     assert!(archil.asked().is_empty());
@@ -478,7 +484,8 @@ fn sizes() {
 }
 
 // Deny-all is Archil's deny default with an allow entry per destination; a
-// port or IPv6 is refused, not widened. Archil takes the policy at create.
+// port or IPv6 is refused, not widened. Archil takes the policy at create,
+// and the provision's answer is enforced.
 #[tokio::test]
 async fn egress_policy() {
     assert_eq!(policy(&EgressRequest::Open).unwrap(), None);
@@ -491,8 +498,10 @@ async fn egress_policy() {
     }
     let archil = Arc::new(ControlPlane::default());
     let provider = provider(&archil).await;
-    provider.provision(provision_request("crew-1", EgressRequest::DenyAll { direct }), &credentials()).await.unwrap();
+    let created = provider.provision(provision_request("crew-1", EgressRequest::DenyAll { direct }), &credentials()).await.unwrap();
     assert_eq!(archil.state.lock().unwrap().created[0]["network"], expected);
+    // The answer states the policy Archil then holds: a deny default, enforced.
+    assert_eq!(created.into_inner().egress, Enforcement::Enforced);
 }
 
 // Inspect reads the policy Archil states: a deny default is enforced, open
@@ -532,19 +541,24 @@ async fn inspect_states_the_policy_and_archils_words() {
 }
 
 // On a shared account Archil filters the list to the owner label; on an owned
-// one it lists everything. A cursor in the answer means a short list.
+// one it lists everything. Rows carry the label decoded. A cursor in the answer means a short list.
 #[tokio::test]
 async fn list_filters_by_the_owner_label() {
     let archil = Arc::new(ControlPlane::default());
-    archil.put("mine", "running", json!({"flotilla.label": "crew-1", "drydock.provider": "lab"}));
+    archil.put("mine", "running", json!({"flotilla.label": "crew_2f1", "drydock.provider": "lab"}));
+    archil.put("unwritten", "running", json!({"flotilla.label": "crew_1", "drydock.provider": "lab"}));
     archil.put("theirs", "running", json!({"app": "web"}));
     let shared = provider(&archil).await;
     let listed = shared.list(&credentials()).await.unwrap();
-    assert_eq!(listed.iter().map(|e| (e.id.as_str(), e.label.as_deref())).collect::<Vec<_>>(), [("mine", Some("crew-1"))]);
+    // The label decoded; one drydock did not write has none.
+    assert_eq!(
+        listed.iter().map(|e| (e.id.as_str(), e.label.as_deref())).collect::<Vec<_>>(),
+        [("mine", Some("crew/1")), ("unwritten", None)]
+    );
     assert_eq!(archil.asked(), ["GET /api/sandboxes?label=drydock.provider%3Dlab"]);
     let (dialer, _) = drydock_transport::memory();
     let owned = configure(json!({}), Ownership::OwnedAccount, archil.clone(), Arc::new(dialer)).await.unwrap();
-    assert_eq!(owned.list(&credentials()).await.unwrap().len(), 2);
+    assert_eq!(owned.list(&credentials()).await.unwrap().len(), 3);
     assert_eq!(archil.asked(), ["GET /api/sandboxes"]);
     archil.state.lock().unwrap().cursor = Some("c2");
     assert!(matches!(shared.list(&credentials()).await, Err(ProtocolError::Internal { .. })));
@@ -697,7 +711,7 @@ async fn files_upload_through_stdin() {
     let start = endpoint.starts.lock().unwrap()[0].clone();
     assert_eq!(start.env["ARCHIL_FILE_PARENT"], "/opt/drydock");
     assert_eq!(start.env["ARCHIL_FILE_TARGET"], "/opt/drydock/drydock-agent");
-    assert_eq!(start.env["ARCHIL_FILE_TEMP"], "/opt/drydock/.drydock-agent.drydock-upload");
+    assert_eq!(start.env["ARCHIL_FILE_TEMPLATE"], "/opt/drydock/.drydock-agent.drydock-upload.XXXXXX");
     assert_eq!(start.env["ARCHIL_FILE_MODE"], "755");
     assert!(endpoint.chunks.lock().unwrap().iter().all(|n| *n <= MAX_DATA));
     // A relative path names no place in the sandbox: refused before any call.
@@ -705,6 +719,59 @@ async fn files_upload_through_stdin() {
     let refused = provider.operations().files.unwrap().put("sb", relative, Bytes::from_static(b"x"), &credentials()).await;
     assert!(matches!(refused, Err(ProtocolError::Refused { .. })), "{refused:?}");
     assert_eq!(endpoint.starts.lock().unwrap().len(), 1);
+}
+
+/// Both uploads of [`concurrent_uploads_of_one_path_both_land_whole`] wait
+/// here with half their bytes written.
+static HALFWAY: std::sync::Barrier = std::sync::Barrier::new(2);
+
+// Two uploads of one path at once, as two provisions of one label each put
+// the agent: the stand-in runs Archil's command for real, under `sh` on this
+// machine, and holds each with half its stdin written (more than a pipe
+// holds, so both are already writing) until the other is there too. Both
+// succeed, the file in place is one whole copy with its mode, it runs, and
+// no temporary file is left beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_uploads_of_one_path_both_land_whole() {
+    fn sh(start: &Start, stdin: &[u8]) -> Vec<Server> {
+        use std::{io::Write, process::Stdio};
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &start.command])
+            .envs(&start.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let (first, rest) = stdin.split_at(stdin.len() / 2);
+        input.write_all(first).unwrap();
+        HALFWAY.wait();
+        input.write_all(rest).unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        let mut answer = vec![Server::Stderr(Output { offset: 0, data: output.stderr })];
+        answer.push(exit(output.status.code().unwrap_or(-1)));
+        answer
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let (provider, _) = guest(sh).await;
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("opt/drydock/drydock-agent");
+    let mut agent = b"#!/bin/sh\necho agent\nexit 0\n".to_vec();
+    agent.resize(1 << 20, b'\n');
+    let put = || async {
+        let file = GuestFile { path: target.to_str().unwrap().into(), mode: 0o755 };
+        provider.operations().files.unwrap().put("sb", file, Bytes::from(agent.clone()), &credentials()).await
+    };
+    let (a, b) = tokio::join!(put(), put());
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), agent);
+    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o755);
+    assert_eq!(std::process::Command::new(&target).output().unwrap().stdout, b"agent\n");
+    let beside: Vec<_> = std::fs::read_dir(target.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(beside, ["drydock-agent"]);
 }
 
 // The relay is the agent's bridge as an Archil process: bytes in are its

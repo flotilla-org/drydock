@@ -11,8 +11,9 @@
 //! believes where the two disagree.
 //!
 //! A sandbox carries up to 32 labels, set at create and immutable after. The
-//! label goes on as `flotilla.label`, and, on a shared account, the owner tag
-//! as `drydock.provider`; Archil's list filters on the owner tag. Labels are
+//! label goes on as `flotilla.label`, encoded into the characters Archil's
+//! label values take ([`kit::labels`]), and, on a shared account, the owner
+//! tag as `drydock.provider`; Archil's list filters on the owner tag. Labels are
 //! not exclusive: drydockd takes up a label's sandbox from the list.
 use crate::{
     kit::{
@@ -221,6 +222,34 @@ fn shape(size: &Size) -> Result<Value> {
     }
 }
 
+/// The label as Archil holds it: encoded ([`kit::labels`]), since Archil's
+/// label values take only letters, digits, `.`, `_` and `-`, and refused
+/// when the encoded form is longer than Archil's 63 characters, never cut.
+fn label_tag(label: &str) -> Result<String> {
+    let encoded = kit::labels::encode(label);
+    if encoded.is_empty() {
+        return Err(refused("Archil keeps the label as a sandbox label value, which is never empty"));
+    }
+    if encoded.len() > 63 {
+        return Err(refused(format!(
+            "Archil keeps the label as a sandbox label value of at most 63 characters, and {label:?} takes {} there: \
+             letters, digits, '.' and '-' take one each, any other byte three",
+            encoded.len()
+        )));
+    }
+    Ok(encoded)
+}
+
+/// The egress of `environment` under the policy Archil states: enforced when
+/// [`enforced`], its identity a digest of the policy as stated.
+fn stated(environment: &mut Environment, network: Network) {
+    if enforced(&network) {
+        environment.egress = Enforcement::Enforced;
+    }
+    let stated = json!({"egress": network.egress, "managed": network.managed});
+    environment.egress_policy = Some(kit::digest(&stated.to_string()));
+}
+
 /// A label key or value as Archil holds one: 1 to 63 letters, digits, `.`,
 /// `_` or `-`. Anything else is refused, never cut or rewritten.
 fn label_value<'a>(value: &'a str, what: &str) -> Result<&'a str> {
@@ -318,8 +347,9 @@ impl Archil {
         let url = self.sandbox_url(id, &[change])?;
         Ok(self.api.call::<Envelope<Sandbox>>(Method::POST, url, Body::None, c).await?.data)
     }
-    /// A row as Archil gives it. Its label is the `flotilla.label` label, and
-    /// its tags are its labels.
+    /// A row as Archil gives it. Its label is the `flotilla.label` label
+    /// decoded (none when drydock did not write it), and its tags are its
+    /// labels as Archil holds them.
     fn environment(&self, v: Sandbox) -> Environment {
         let state = kit::observe(STATES, &v.status);
         let time = match &*v.status {
@@ -329,7 +359,7 @@ impl Archil {
         };
         Environment {
             id: v.sandbox_id.into(),
-            label: v.labels.as_ref().and_then(|l| l.get(LABEL_TAG).cloned()),
+            label: v.labels.as_ref().and_then(|l| l.get(LABEL_TAG)).and_then(|l| kit::labels::decode(l)),
             provider: self.name.clone(),
             state,
             // Archil states vCPUs and memory, and no disk size.
@@ -404,9 +434,9 @@ impl Provider for Archil {
         check_prepared(ARCHIL, &self.name, &r.prepared, &r.prepared.image_digest)?;
         let mut body = shape(&r.size)?;
         let network = policy(&r.egress)?;
-        let mut labels = BTreeMap::from([(LABEL_TAG, label_value(&r.label, "label")?)]);
+        let mut labels = BTreeMap::from([(LABEL_TAG, label_tag(&r.label)?)]);
         if self.ownership == Ownership::SharedAccount {
-            labels.insert(OWNER_TAG, &self.name);
+            labels.insert(OWNER_TAG, self.name.clone());
         }
         body["base_image"] = json!(r.prepared.image_digest);
         body["labels"] = json!(labels);
@@ -417,7 +447,15 @@ impl Provider for Archil {
         let url = self.api.url(&["api", "sandboxes"])?;
         let created: Envelope<Sandbox> =
             self.api.call(Method::POST, url, Body::json(&body)?, c).await.map_err(ProvisionFailure::creating)?;
-        Ok(Provisioned::Created(self.environment(created.data)))
+        let mut environment = self.environment(created.data);
+        // The create's answer states no policy, so the answer is Archil's
+        // read of the one it holds, as inspect's is. Archil made the sandbox
+        // either way: a failed read leaves its egress unstated, not the
+        // provision failed.
+        if let Ok(network) = self.api.get::<Envelope<Network>>(self.sandbox_url(&environment.id, &["network"])?, c).await {
+            stated(&mut environment, network.data);
+        }
+        Ok(Provisioned::Created(environment))
     }
     /// Every sandbox, in one unpaged list, filtered on a shared account to the
     /// instance's owner label by Archil: drydockd applies ownership to the tags.
@@ -450,11 +488,7 @@ impl Provider for Archil {
             Err(ProtocolError::Refused { .. }) if !running => return Ok(environment),
             Err(error) => return Err(error),
         };
-        if enforced(&network) {
-            environment.egress = Enforcement::Enforced;
-        }
-        let stated = json!({"egress": network.egress, "managed": network.managed});
-        environment.egress_policy = Some(kit::digest(&stated.to_string()));
+        stated(&mut environment, network);
         Ok(environment)
     }
     /// Archil deletes only a stopped, exited or failed sandbox. Another one is
@@ -582,14 +616,18 @@ impl Exec for Archil {
 }
 
 /// Archil's SDKs upload a file as a command fed through stdin: written beside
-/// the target, its mode set, then moved into place, parents made first.
+/// the target, its mode set, then moved into place, parents made first. The
+/// temporary file is each upload's own (`mktemp`), so uploads of one path at
+/// once (two provisions of one label each putting the agent) never write one
+/// file: each moves a whole file into place, and the target is never a file
+/// still open for writing, which `exec` refuses ("Text file busy").
 const UPLOAD: &str = r#"set -eu
 mkdir -p "$ARCHIL_FILE_PARENT"
-trap 'rm -f "$ARCHIL_FILE_TEMP"' EXIT HUP INT TERM
-: > "$ARCHIL_FILE_TEMP"
-cat > "$ARCHIL_FILE_TEMP"
-chmod "$ARCHIL_FILE_MODE" "$ARCHIL_FILE_TEMP"
-mv -f "$ARCHIL_FILE_TEMP" "$ARCHIL_FILE_TARGET"
+temp=$(mktemp "$ARCHIL_FILE_TEMPLATE")
+trap 'rm -f "$temp"' EXIT HUP INT TERM
+cat > "$temp"
+chmod "$ARCHIL_FILE_MODE" "$temp"
+mv -f "$temp" "$ARCHIL_FILE_TARGET"
 trap - EXIT HUP INT TERM"#;
 
 #[async_trait]
@@ -605,7 +643,7 @@ impl GuestFiles for Archil {
         let env = BTreeMap::from([
             ("ARCHIL_FILE_PARENT".to_owned(), parent.to_owned()),
             ("ARCHIL_FILE_TARGET".to_owned(), file.path.clone()),
-            ("ARCHIL_FILE_TEMP".to_owned(), format!("{}/.{name}.drydock-upload", parent.trim_end_matches('/'))),
+            ("ARCHIL_FILE_TEMPLATE".to_owned(), format!("{}/.{name}.drydock-upload.XXXXXX", parent.trim_end_matches('/'))),
             ("ARCHIL_FILE_MODE".to_owned(), format!("{:o}", file.mode)),
         ]);
         let within = Duration::from_secs(self.settings.upload_seconds);
