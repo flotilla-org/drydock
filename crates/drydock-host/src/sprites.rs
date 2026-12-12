@@ -867,16 +867,22 @@ impl SuspendResume for Sprites {
 }
 
 impl Sprites {
-    /// The Sprite already named for a label, as Sprites holds it. One that
-    /// has never started (Sprites leaves `last_start` on every start) is
-    /// another provision's launch, in flight or cut short: this provision
-    /// does its remaining steps too, as [`Sprites::launch`] does them, so
-    /// provisions of a label from drydockds sharing an account converge on
-    /// the one Sprite, and one cut short before its rules is never started
-    /// without them. One with
-    /// rules where none were asked for is not the one asked for, nor is one
-    /// that has started without the rules asked for: exec would start it
-    /// with open egress.
+    /// The Sprite already named for a label, as Sprites holds it.
+    ///
+    /// One that has never started (Sprites leaves `last_start` on every
+    /// start) is another provision's launch, in flight or cut short. This
+    /// provision does its remaining steps too, as [`Sprites::launch`] does
+    /// them, so provisions of a label from drydockds sharing an account
+    /// converge on the one Sprite, and one cut short before its rules is
+    /// never started without them. Two such provisions may both put the
+    /// rules on: Sprites' rules call replaces the policy whole ("changing one
+    /// set for another applies in place"), so the same rules twice are the
+    /// same policy, and one sent while the other is in flight is Sprites'
+    /// 409, which [`Sprites::launch`] reads as the other doing the step.
+    ///
+    /// A Sprite with rules where none were asked for is not the one asked
+    /// for. Nor is one that has started without the rules asked for: exec
+    /// would start it with open egress.
     async fn existing(&self, name: &str, rules: Option<&[Value]>, c: &Credentials) -> ProvisionResult {
         let left = |error| ProvisionFailure { error, left: Left::Made { provider: self.name.clone(), id: name.to_owned() } };
         let (sprite, policy) = self.fetch(name, c).await.map_err(left)?;
