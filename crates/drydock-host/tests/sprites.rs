@@ -97,6 +97,24 @@ fn valid_name(name: &str) -> bool {
         && name.len() <= 64
         && !name.contains("--")
 }
+/// Sprites' label rule, as observed live on 2026-12-12; its reference does
+/// not give it. A label starts with a letter or digit, then has letters,
+/// digits, `_`, `.`, `:` and `-`, at most 128 bytes. The refusal names the
+/// label's place.
+fn label_refusal(labels: &[String]) -> Option<String> {
+    labels.iter().enumerate().find_map(|(i, label)| {
+        let mut bytes = label.bytes();
+        let format =
+            bytes.next().is_some_and(|b| b.is_ascii_alphanumeric()) && bytes.all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b));
+        if label.len() > 128 {
+            Some(format!("labels.{i} must be at most 128 bytes"))
+        } else if !format {
+            Some(format!("labels.{i} has invalid format"))
+        } else {
+            None
+        }
+    })
+}
 /// A network rule: a domain rule (`domain`, `action`), a preset
 /// (`include`), or an address rule (`address`, `protocol`, `port`, never 53).
 fn valid_rule(rule: &Value) -> std::result::Result<(), &'static str> {
@@ -148,6 +166,9 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
             let Some(body) = json_body() else { return refusal(StatusCode::BAD_REQUEST, "invalid_request", "a JSON body") };
             let name = body["name"].as_str().unwrap_or("").to_lowercase();
             let labels: Vec<String> = serde_json::from_value(body["labels"].clone()).unwrap_or_default();
+            if let Some(message) = label_refusal(&labels) {
+                return refusal(StatusCode::BAD_REQUEST, "invalid_config", &message);
+            }
             let config = &body["config"];
             let image = config["image_url"].as_str().unwrap_or("");
             let ok = valid_name(&name)
@@ -310,8 +331,12 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
             axum::Json(json!({"path": path, "size": bytes.len(), "mode": mode})).into_response()
         }
         ("GET", ["v1", "changefeed"]) => {
-            // The changefeed honours a label: only Sprites with it.
+            // The changefeed honours a label: only Sprites with it. A filter
+            // is held to the labels' rule, as its labels are.
             let label = first("label");
+            if let Some(message) = label_refusal(label.as_slice()) {
+                return refusal(StatusCode::BAD_REQUEST, "invalid_request", &message);
+            }
             let mut lines = vec![json!({"type": "changefeed_status", "status": "following"})];
             for (name, held) in &v.sprites {
                 if label.as_ref().is_none_or(|l| held.labels.contains(l)) {
@@ -365,6 +390,9 @@ struct Harness {
     _stand_in: StandIn,
 }
 async fn sprites(ownership: &str) -> Harness {
+    sprites_named("fly", ownership).await
+}
+async fn sprites_named(instance: &str, ownership: &str) -> Harness {
     rigging_tls::install_default_provider();
     let vendor = Shared::default();
     let stand_in = StandIn::start(ORIGIN, Router::new().fallback(any(serve)).with_state(vendor.clone())).await;
@@ -372,7 +400,7 @@ async fn sprites(ownership: &str) -> Harness {
     let module = SpritesModule::with_dialer(Arc::new(dialer));
     let config: ProviderConfiguration =
         serde_json::from_value(json!({"module": "sprites", "ownership": ownership, "settings": {}})).unwrap();
-    let provider = module.configure("fly", &config, stand_in.http.clone()).await.unwrap();
+    let provider = module.configure(instance, &config, stand_in.http.clone()).await.unwrap();
     Harness { provider, vendor, listener, _stand_in: stand_in }
 }
 fn key() -> Credentials {
@@ -536,12 +564,56 @@ async fn a_list_whose_rules_cannot_be_read_fails() {
     assert!(matches!(h.provider.list(&key()).await, Err(ProtocolError::Unavailable { .. })));
 }
 
+// A label is arbitrary text, and Sprites' labels take few characters: it is
+// kept encoded within them and read back as it was, by list and inspect.
+#[tokio::test]
+async fn a_label_is_kept_encoded_and_read_back_verbatim() {
+    let h = sprites("shared_account").await;
+    let label = "Crew/vessel 1 ü_x:y";
+    let row = h.provision(label, EgressRequest::Open).await;
+    assert_eq!(h.held(&row.id).labels, ["flotilla.label:Crew_2fvessel_201_20_c3_bc_5fx_3ay", "drydock.provider:fly"]);
+    assert_eq!(row.label.as_deref(), Some(label));
+    assert_eq!(h.provider.inspect(&row.id, &key()).await.unwrap().label.as_deref(), Some(label));
+    let listed = h.provider.list(&key()).await.unwrap();
+    assert_eq!(listed[0].vendor.as_ref().unwrap().tags.as_ref().unwrap()["flotilla.label"], label);
+}
+
+// A label tag that is not exactly what the module would write is not the
+// module's: the Sprite is not ours, and no label is guessed from it.
+#[tokio::test]
+async fn a_label_tag_that_does_not_decode_is_not_ours() {
+    let h = sprites("shared_account").await;
+    let row = h.provision("vessel", EgressRequest::Open).await;
+    for (name, tag) in [("upper", "flotilla.label:a_41"), ("bad-hex", "flotilla.label:a_zz"), ("cut", "flotilla.label:a_c3")] {
+        let held = Held { labels: vec![tag.into(), "drydock.provider:fly".into()], ..h.held(&row.id) };
+        h.vendor.lock().unwrap().sprites.insert(name.into(), held);
+    }
+    for row in h.provider.list(&key()).await.unwrap().iter().filter(|r| r.id != row.id) {
+        assert_eq!((&row.label, &row.vendor.as_ref().unwrap().tags), (&None, &None), "{}", row.id);
+    }
+}
+
+// An instance name is arbitrary text too: the owner tag carries it encoded,
+// and the changefeed is narrowed by that tag.
+#[tokio::test]
+async fn an_instance_name_is_encoded_in_the_owner_tag_and_feed_filter() {
+    let h = sprites_named("my sprites", "shared_account").await;
+    let mut r = request("vessel", EgressRequest::Open);
+    r.prepared.provider = "my sprites".into();
+    let row = h.provider.provision(r, &key()).await.unwrap().into_inner();
+    assert_eq!(h.held(&row.id).labels, ["flotilla.label:vessel", "drydock.provider:my_20sprites"]);
+    assert_eq!(row.vendor.unwrap().tags.unwrap()[OWNER_TAG], "my sprites");
+    let mut text = String::new();
+    h.provider.operations().feed.unwrap().open(&key()).await.unwrap().read_to_string(&mut text).await.unwrap();
+    assert!(text.contains(&format!("\"name\":\"{}\"", row.id)), "{text}");
+}
+
 // On an owned account nothing is tagged, though the label is still read.
 #[tokio::test]
 async fn an_owned_account_tags_nothing() {
     let h = sprites("owned_account").await;
     let row = h.provision("vessel", EgressRequest::Open).await;
-    assert_eq!(h.held(&row.id).labels, ["flotilla.label=vessel"]);
+    assert_eq!(h.held(&row.id).labels, ["flotilla.label:vessel"]);
     assert_eq!((row.vendor.unwrap().tags, row.label.as_deref()), (None, Some("vessel")));
 }
 
@@ -707,8 +779,8 @@ async fn the_changefeed_is_read_line_by_line() {
 }
 
 // What Sprites cannot express is refused before any call, in its terms: an
-// address range (Sprites' address rules name a port), DNS's port, and sizes
-// past Sprites' limits.
+// address range (Sprites' address rules name a port), DNS's port, sizes
+// past Sprites' limits, and a label too long for a Sprite label encoded.
 #[tokio::test]
 async fn what_sprites_cannot_express_is_refused_before_any_call() {
     let h = sprites("shared_account").await;
@@ -718,7 +790,9 @@ async fn what_sprites_cannot_express_is_refused_before_any_call() {
     };
     let mut big = request("big", EgressRequest::Open);
     big.size.cpus = 17.0;
-    for r in [request("cidr", cidr), request("dns", dns), big] {
+    // `flotilla.label:` and 114 bytes: one past Sprites' 128.
+    let long = request(&"x".repeat(114), EgressRequest::Open);
+    for r in [request("cidr", cidr), request("dns", dns), big, long] {
         let failure = h.provider.provision(r, &key()).await.unwrap_err();
         assert!(matches!(failure.error, ProtocolError::Refused { .. }), "{:?}", failure.error);
     }

@@ -11,9 +11,10 @@
 //! module gives a Sprite is its environment id, made from the instance and
 //! the label (see [`sprite_name`]). Sprites refuses a second create of a name
 //! (409, with no idempotency key), so a second provision of a label finds the
-//! first Sprite. Sprites' labels are plain strings: the module keeps
-//! `flotilla.label=<label>`, and on a shared account `drydock.provider=<instance>`,
-//! among them, and reads them back as tags. Sprites' list ignores a label
+//! first Sprite. Sprites' labels take only a few characters (see
+//! [`label`]), so the module keeps `flotilla.label:<label>`, and on a shared
+//! account `drydock.provider:<instance>`, each value encoded, among them, and
+//! reads them back as tags. Sprites' list ignores a label
 //! filter, so drydockd filters by tag; its changefeed honours one.
 use crate::{
     kit::{
@@ -227,13 +228,18 @@ impl Module for SpritesModule {
         }
         let beta = HeaderValue::from_str(&settings.beta).map_err(|_| refused("Sprites' beta setting is not a header value"))?;
         let api = Api::new(SPRITES, &settings.api_url, Auth::Bearer, http)?.classify(classify).header(HeaderName::from_static(BETA), beta);
-        Ok(Arc::new(Sprites { name: name.to_owned(), ownership: config.ownership, settings, api, dialer: self.dialer.clone() }))
+        let owner = match config.ownership {
+            Ownership::SharedAccount => Some(label(OWNER, name)?),
+            Ownership::OwnedAccount => None,
+        };
+        Ok(Arc::new(Sprites { name: name.to_owned(), owner, settings, api, dialer: self.dialer.clone() }))
     }
 }
 
 pub struct Sprites {
     name: String,
-    ownership: Ownership,
+    /// The owner tag as a Sprite label, on a shared account.
+    owner: Option<String>,
     settings: Settings,
     api: Api,
     dialer: Arc<dyn WebSocketDialer>,
@@ -381,9 +387,72 @@ fn limits(size: &Size) -> Result<Value> {
     Ok(config)
 }
 
-/// The label tag, as a Sprite label.
-fn label_tag(label: &str) -> String {
-    format!("{LABEL_TAG}={label}")
+/// The longest label Sprites takes.
+const LABEL_BYTES: usize = 128;
+
+/// A tag as a Sprite label: `key:value`, the value encoded. Sprites refuses a
+/// label unless it starts with a letter or digit, then has only letters,
+/// digits, `_`, `.`, `:` and `-`, at most 128 bytes ("labels.0 has invalid
+/// format"). That rule was observed live on 2026-12-12; Sprites' reference
+/// does not give it. A value is arbitrary text, so it is encoded reversibly
+/// ([`encode`]). One that does not fit is refused, not cut or split: a tag
+/// must read back as it was written, and one label is one tag.
+fn label(key: &str, value: &str) -> Result<String> {
+    let label = format!("{key}:{}", encode(value));
+    if label.len() > LABEL_BYTES {
+        return Err(refused(format!(
+            "Sprites' labels are at most {LABEL_BYTES} bytes, and {key} {value:?} takes {} as one: letters, digits, `.` and `-` take a byte each, any other byte three",
+            label.len()
+        )));
+    }
+    Ok(label)
+}
+
+/// `value` in characters Sprites' labels take: letters, digits, `.` and `-`
+/// as they are, and every other byte of its UTF-8 (`_` included) as `_`
+/// and two lowercase hex digits.
+fn encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if plain(byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("_{byte:02x}"));
+        }
+    }
+    encoded
+}
+
+/// The value [`encode`] made, or none when `encoded` is not exactly what
+/// it would make of some text: a label this module did not write.
+fn decode(encoded: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut rest = encoded.as_bytes();
+    while let Some((&first, tail)) = rest.split_first() {
+        if plain(first) {
+            bytes.push(first);
+            rest = tail;
+            continue;
+        }
+        let (&[b'_', high, low], tail) = rest.split_first_chunk::<3>()? else { return None };
+        let hex = |d: u8| match d {
+            b'0'..=b'9' => Some(d - b'0'),
+            b'a'..=b'f' => Some(d - b'a' + 10),
+            _ => None,
+        };
+        let byte = hex(high)? << 4 | hex(low)?;
+        if plain(byte) {
+            return None;
+        }
+        bytes.push(byte);
+        rest = tail;
+    }
+    String::from_utf8(bytes).ok().filter(|value| !value.is_empty())
+}
+
+/// A byte a Sprite label carries as itself.
+fn plain(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-'
 }
 
 impl Sprites {
@@ -395,7 +464,7 @@ impl Sprites {
     }
     /// The owner tag, as a Sprite label, on a shared account.
     fn owner_label(&self) -> Option<String> {
-        (self.ownership == Ownership::SharedAccount).then(|| format!("{OWNER}={}", self.name))
+        self.owner.clone()
     }
     /// One call that answers with a stream of lines, read to its end: an
     /// `error` line is the call's error, whatever the status said.
@@ -412,9 +481,17 @@ impl Sprites {
     fn environment(&self, v: Sprite, policy: Option<Policy>) -> Result<Environment> {
         let mut state = kit::observe(STATES, &v.status);
         cause(&mut state, v.stop_reason.as_ref());
-        let label = v.labels.iter().find_map(|l| l.strip_prefix(&format!("{LABEL_TAG}="))).map(str::to_owned);
+        // A label tag that does not decode, or more than one, is not one
+        // this module wrote: the Sprite is not ours, whatever else it holds.
+        let prefix = format!("{LABEL_TAG}:");
+        let found: Vec<&str> = v.labels.iter().filter_map(|l| l.strip_prefix(&prefix)).collect();
+        let (label, ours) = match found[..] {
+            [] => (None, true),
+            [one] => decode(one).map_or((None, false), |label| (Some(label), true)),
+            _ => (None, false),
+        };
         let owner = self.owner_label();
-        let tags = owner.filter(|owner| v.labels.contains(owner)).map(|_| {
+        let tags = owner.filter(|owner| ours && v.labels.contains(owner)).map(|_| {
             let label = label.iter().map(|label| (LABEL_TAG.to_owned(), label.clone()));
             [(OWNER.to_owned(), self.name.clone())].into_iter().chain(label).collect()
         });
@@ -590,7 +667,7 @@ impl Provider for Sprites {
         if let Some(init) = &self.settings.init {
             config["init"] = json!(init);
         }
-        let labels: Vec<String> = [label_tag(&r.label)].into_iter().chain(self.owner_label()).collect();
+        let labels: Vec<String> = [label(LABEL_TAG, &r.label)?].into_iter().chain(self.owner_label()).collect();
         let body = json!({"name": name, "labels": labels, "start": false, "config": config});
         let url = self.api.url(&["sprites"])?;
         // Sprites may answer 201 with the Sprite, or stream: either way an
