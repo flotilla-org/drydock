@@ -1,0 +1,896 @@
+//! Fly Sprites 2 translator: each verb is Sprites' own operation, and each
+//! answer is what Sprites said. Waiting, idempotence and ownership are
+//! drydockd's. Commands and files go through Sprites' API; drydock reaches the
+//! agent through `drydock-agent --bridge` on Sprites' exec WebSocket.
+//! API contract: https://api.sprites.dev/openapi.json?version=beta-2026-12-01
+//! (Sprites 2, public beta); the full reference is `ssh docs@sprites.dev`.
+//! The operator's trial of 2026-12-11 (drydock#421) settles what those leave
+//! open, and corrects them where it saw otherwise.
+//!
+//! Sprites are keyed by name alone: a get by id is 404. So the name the
+//! module gives a Sprite is its environment id, made from the instance and
+//! the label (see [`sprite_name`]). Sprites refuses a second create of a name
+//! (409, with no idempotency key), so a second provision of a label finds the
+//! first Sprite. Sprites' labels are plain strings: the module keeps
+//! `flotilla.label=<label>`, and on a shared account `drydock.provider=<instance>`,
+//! among them, and reads them back as tags. Sprites' list ignores a label
+//! filter, so drydockd filters by tag; its changefeed honours one.
+use crate::{
+    kit::{
+        self, GIB, LABEL_TAG, StateTable, Vendor,
+        api::{Api, Auth, Body, EXPLANATION_CHARS, Failure, Next, Paging, Text, cut, operation},
+        guest::{Guest, GuestOutput},
+        image::{check_prepare, check_prepared},
+        relay::{BinaryFraming, Frame, binary},
+    },
+    module::*,
+};
+use async_trait::async_trait;
+use drydock_protocol::*;
+use drydock_transport::websocket::{DialError, TlsDialer, WebSocketDialer, tungstenite::http::HeaderMap};
+use reqwest::{
+    Method,
+    header::{HeaderName, HeaderValue},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+const SPRITES: Vendor = Vendor("Sprites");
+const AGENT: &str = "/opt/drydock/drydock-agent";
+/// The Sprites 2 beta every request names.
+const BETA: &str = "sprites-api-beta";
+/// A list page: Sprites takes at most 500.
+const PAGE: usize = 500;
+/// Sprites writes a heartbeat to a changefeed every 15 seconds.
+const HEARTBEAT_MS: u64 = 15_000;
+/// Sprites ends a changefeed after an hour at most.
+const FEED: Duration = Duration::from_secs(3600 + 60);
+/// The most an exec's output holds: Sprites keeps at most 10 MiB.
+const OUTPUT_BYTES: u64 = 10 << 20;
+/// The largest file Sprites writes.
+const FILE_BYTES: usize = 16 << 20;
+/// The tag holding the instance's name, as a Sprite label.
+const OWNER: &str = OWNER_TAG;
+
+/// Sprites' statuses, in both its vocabularies: a list or a get says
+/// `warm` and `cold`, its streams and changefeed `warm_stopped` and
+/// `stopped`. Who stopped a Sprite is read where Sprites states it (see
+/// [`cause`]); `paused` is a Fly operator's pause, as Sprites says.
+const STATES: StateTable = &[
+    ("running", Observation::Running),
+    ("warm", Observation::Stopped { cause: None }),
+    ("warm_stopped", Observation::Stopped { cause: None }),
+    ("cold", Observation::Stopped { cause: None }),
+    ("stopped", Observation::Stopped { cause: None }),
+    ("suspended", Observation::Stopped { cause: None }),
+    ("paused", Observation::Stopped { cause: Some(StopCause::PausedByProvider) }),
+    ("booting", kit::starting()),
+    ("resuming", kit::starting()),
+    ("repairing", kit::starting()),
+    ("waiting_for_image", kit::starting()),
+    ("suspending", kit::stopping()),
+    ("stopping", kit::stopping()),
+    ("deleting", Observation::Transitioning { phase: TransitionPhase::Destroying }),
+    ("error", Observation::Unknown { reason: UnknownReason::ProviderApiError }),
+];
+
+// Sprites' wire types, only the fields read.
+#[derive(Deserialize)]
+struct Sprite {
+    name: Text,
+    #[serde(default)]
+    labels: Vec<String>,
+    status: Text,
+    config: Option<Config>,
+    updated_at_ms: Option<i64>,
+    last_error_message: Option<String>,
+    stop_reason: Option<Reason>,
+    last_start: Option<LastStart>,
+    last_stop: Option<Reason>,
+}
+#[derive(Deserialize)]
+struct Config {
+    max_cpus: Option<f64>,
+    max_ram_gb: Option<f64>,
+    max_disk_gb: Option<f64>,
+}
+/// `stop_reason`, and `last_stop` as the trial saw it: a reason, null when
+/// Sprites states none.
+#[derive(Deserialize)]
+struct Reason {
+    reason: Option<String>,
+}
+#[derive(Deserialize)]
+struct LastStart {
+    from: Option<String>,
+    resumed: Option<bool>,
+    reason: Option<String>,
+}
+#[derive(Deserialize, Default)]
+struct Policy {
+    #[serde(default)]
+    rules: Vec<Value>,
+}
+/// One line of a stream Sprites answers with: a lifecycle change, an exec,
+/// a changefeed.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Line {
+    SpriteStopped {
+        status: Option<String>,
+        reason: Option<String>,
+    },
+    SpriteResumed {},
+    Vm {},
+    Stdout {
+        #[serde(default)]
+        data: String,
+    },
+    Stderr {
+        #[serde(default)]
+        data: String,
+    },
+    Exec {
+        exit_status: Option<i64>,
+        #[serde(default)]
+        truncated: bool,
+    },
+    Sprite {
+        sprite: Box<Sprite>,
+    },
+    SpriteDeleted {
+        name: Text,
+    },
+    /// Inside a 200: `{"error": {...}}`, or `code` and `error` at the top level.
+    Error {
+        error: Option<Value>,
+        code: Option<String>,
+    },
+    /// `sprite_status`, `image_status`, `exec_status`, `heartbeat`,
+    /// `changefeed_status`, `automations`.
+    #[serde(other)]
+    Other,
+}
+
+pub struct SpritesModule {
+    dialer: Arc<dyn WebSocketDialer>,
+}
+impl SpritesModule {
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self::with_dialer(Arc::new(TlsDialer::new()?)))
+    }
+    pub fn with_dialer(dialer: Arc<dyn WebSocketDialer>) -> Self {
+        Self { dialer }
+    }
+}
+
+/// Every key has a default.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Settings {
+    api_url: String,
+    /// The Sprites 2 beta the module is written to.
+    beta: String,
+    /// How long a Sprite runs with nothing keeping it awake before Sprites
+    /// suspends it, 10 to 86400; Sprites' own default (30) when unset.
+    idle_seconds: Option<u64>,
+    /// Whether the image's systemd runs as init: `auto`, `systemd` or
+    /// `none`; Sprites' own default (`auto`) when unset.
+    init: Option<String>,
+    /// How long a create may take: pulling a new image "can take minutes".
+    create_seconds: u64,
+    /// How long a start or a suspend may take.
+    lifecycle_seconds: u64,
+    /// How long one command may run.
+    exec_seconds: u64,
+    /// How long one file upload may take.
+    upload_seconds: u64,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            api_url: "https://api.sprites.dev/v1".into(),
+            beta: "2026-12-01".into(),
+            idle_seconds: None,
+            init: None,
+            create_seconds: 600,
+            lifecycle_seconds: 300,
+            exec_seconds: 60,
+            upload_seconds: 300,
+        }
+    }
+}
+
+#[async_trait]
+impl Module for SpritesModule {
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn smallest_size(&self) -> Size {
+        Size { cpus: 1.0, memory_bytes: GIB, disk_bytes: Some(GIB) }
+    }
+    async fn configure(&self, name: &str, config: &ProviderConfiguration, http: Arc<dyn HttpClient>) -> Result<Arc<dyn Provider>> {
+        let settings: Settings =
+            serde_json::from_value(json!(config.settings)).map_err(|e| refused(format!("invalid Sprites settings: {e}")))?;
+        if [settings.create_seconds, settings.lifecycle_seconds, settings.exec_seconds, settings.upload_seconds].contains(&0) {
+            return Err(refused("Sprites' create, lifecycle, exec and upload settings must be positive"));
+        }
+        if settings.idle_seconds.is_some_and(|s| !(10..=86_400).contains(&s)) {
+            return Err(refused("Sprites' idle timeout is 10 to 86400 seconds: write idle_seconds = 60, or leave it out"));
+        }
+        if settings.init.as_deref().is_some_and(|i| !["auto", "systemd", "none"].contains(&i)) {
+            return Err(refused("Sprites' init is auto, systemd or none: write init = \"systemd\", or leave it out"));
+        }
+        let beta = HeaderValue::from_str(&settings.beta).map_err(|_| refused("Sprites' beta setting is not a header value"))?;
+        let api = Api::new(SPRITES, &settings.api_url, Auth::Bearer, http)?.classify(classify).header(HeaderName::from_static(BETA), beta);
+        Ok(Arc::new(Sprites { name: name.to_owned(), ownership: config.ownership, settings, api, dialer: self.dialer.clone() }))
+    }
+}
+
+pub struct Sprites {
+    name: String,
+    ownership: Ownership,
+    settings: Settings,
+    api: Api,
+    dialer: Arc<dyn WebSocketDialer>,
+}
+
+/// Sprites' errors: `{"error": {"code", "message"}}` or `{"error": "message"}`
+/// before a stream starts, or a problem document (`detail`).
+fn classify(f: &Failure) -> ProtocolError {
+    let body: Value = serde_json::from_slice(f.body).unwrap_or_default();
+    let explanation = error_text(&body).unwrap_or_else(|| f.message());
+    let reason = f.reason(&explanation);
+    match f.status {
+        // A name is taken, or another operation on the Sprite is under way.
+        409 => ProtocolError::Conflict { reason },
+        _ => f.standard(reason),
+    }
+}
+/// `code: message`, from any of Sprites' error shapes.
+fn error_text(body: &Value) -> Option<String> {
+    let error = body.get("error");
+    let nested = |key| error.and_then(|e| e.get(key)).and_then(Value::as_str);
+    let top = |key| body.get(key).and_then(Value::as_str);
+    let code = nested("code").or(top("code"));
+    let message = nested("message").or(error.and_then(Value::as_str)).or(top("message")).or(top("detail"));
+    let text = match (code, message) {
+        (Some(code), Some(message)) if code != message => format!("{code}: {message}"),
+        (Some(text), _) | (None, Some(text)) => text.to_owned(),
+        (None, None) => return None,
+    };
+    Some(cut(&text, EXPLANATION_CHARS))
+}
+/// An `error` line inside a 200. Sprites marks some retryable, and a Sprite
+/// still `repairing` can be started again.
+fn stream_error(operation: &str, error: Option<&Value>, code: Option<&str>) -> ProtocolError {
+    let body = json!({"error": error, "code": code});
+    let text = error_text(&body).unwrap_or_else(|| "no reason given".into());
+    let reason = format!("{SPRITES} {operation}: {text}");
+    let code = error.and_then(|e| e.get("code")).and_then(Value::as_str).or(code);
+    let retryable = error.and_then(|e| e.get("retryable")).and_then(Value::as_bool) == Some(true);
+    if retryable || matches!(code, Some("sprite_repairing" | "image_builders_busy" | "control_plane_unavailable" | "storage_busy")) {
+        ProtocolError::unavailable(reason, None)
+    } else {
+        ProtocolError::Refused { reason }
+    }
+}
+
+/// The name a Sprite gets for a label: the label's letters and digits, then
+/// a digest of the instance and the label, so two labels (or two instances'
+/// labels) never meet. Sprites takes letters, digits, `_`, `.` and `-`, at
+/// most 64 bytes, never `--`, and stores the name lowercase.
+fn sprite_name(instance: &str, label: &str) -> String {
+    let mut readable = String::new();
+    for c in label.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            readable.push(c);
+        } else if !readable.is_empty() && !readable.ends_with('-') {
+            readable.push('-');
+        }
+        if readable.len() >= 40 {
+            break;
+        }
+    }
+    let readable = readable.trim_end_matches('-');
+    let digest = &kit::digest(&format!("{instance}\0{label}"))[..12];
+    if readable.is_empty() { format!("dd-{digest}") } else { format!("{readable}-{digest}") }
+}
+
+/// The egress request as Sprites' network rules; none for open egress. With
+/// rules, everything they do not allow is denied, so deny-all is a rule that
+/// allows nothing. A host is a domain rule, which Sprites applies to DNS,
+/// HTTP and HTTPS; a host with a port is an address rule. Sprites' address
+/// rules name a port, so an address range is refused; it takes no IPv6.
+fn rules(request: &EgressRequest) -> Result<Option<Vec<Value>>> {
+    let EgressRequest::DenyAll { direct } = request else { return Ok(None) };
+    if direct.is_empty() {
+        return Ok(Some(vec![json!({"domain": "*", "action": "deny"})]));
+    }
+    let mut rules = Vec::new();
+    for destination in direct {
+        rules.push(match destination {
+            Destination::Host { host } => json!({"domain": host.as_str(), "action": "allow"}),
+            Destination::HostPort { port, .. } if port.get() == 53 => {
+                return Err(refused("Sprites' address rules cannot name port 53: Sprites answers DNS itself"));
+            }
+            Destination::HostPort { host, port } if !kit::egress::ipv6(host.as_str()) => {
+                json!({"address": host.as_str(), "protocol": "tcp", "port": port.get()})
+            }
+            Destination::HostPort { .. } => return Err(refused("Sprites does not support IPv6 egress")),
+            Destination::Cidr { .. } => {
+                return Err(refused("Sprites' address rules name a protocol and a port: an address range on every port cannot be allowed"));
+            }
+        });
+    }
+    Ok(Some(rules))
+}
+
+fn egress_model() -> EgressModel {
+    const REFERENCE: &str = "https://api.sprites.dev/openapi.json?version=beta-2026-12-01";
+    use EgressShape::*;
+    EgressModel {
+        shapes: vec![Open, DenyAll, AllowDomains],
+        // Sprites resolves and connects for the guest itself; root in the
+        // guest cannot bypass the rules (the trial of 2026-12-11).
+        enforced: EnforcementSite::OutsideGuest,
+        side_effects: vec![
+            EgressSideEffect {
+                shapes: vec![DenyAll, AllowDomains],
+                opens: vec![],
+                note: "Sprites answers DNS itself under any rules, and terminates HTTPS to an allowed domain with a CA of the \
+                       Sprite's own, which its environment (SSL_CERT_FILE) names."
+                    .into(),
+            },
+            EgressSideEffect {
+                shapes: vec![AllowDomains],
+                opens: vec![],
+                note: "A domain rule allows DNS, HTTP and HTTPS to the domain, and no other port; a host with a port is an \
+                       address rule, which allows that TCP port to it directly."
+                    .into(),
+            },
+        ],
+        // Changing one set of rules for another applies in place; the first
+        // rules, or removing the last, cold-restart the Sprite.
+        mutable_while_running: true,
+        sources: vec![REFERENCE.into(), format!("{REFERENCE}#/components/schemas/NetworkRule")],
+    }
+}
+
+/// The size as Sprites' config: whole vCPUs from 1 to 16, memory up to 32
+/// GiB, disk up to 1024 GiB or Sprites' default (100 GiB). Each is the
+/// Sprite's maximum.
+fn limits(size: &Size) -> Result<Value> {
+    let gib = |bytes: u64| bytes as f64 / GIB as f64;
+    let cpus = size.cpus.is_finite() && size.cpus.fract() == 0.0 && (1.0..=16.0).contains(&size.cpus);
+    let memory = size.memory_bytes > 0 && size.memory_bytes <= 32 * GIB;
+    let disk = size.disk_bytes.is_none_or(|d| d > 0 && d <= 1024 * GIB);
+    if !(cpus && memory && disk) {
+        return Err(refused(
+            "Sprites sizes: 1 to 16 whole vCPUs, at most 32 GiB of memory, and at most 1024 GiB of disk or none (Sprites' default)",
+        ));
+    }
+    let mut config = json!({"max_cpus": size.cpus as u64, "max_ram_gb": gib(size.memory_bytes)});
+    if let Some(disk) = size.disk_bytes {
+        config["max_disk_gb"] = json!(gib(disk));
+    }
+    Ok(config)
+}
+
+/// The label tag, as a Sprite label.
+fn label_tag(label: &str) -> String {
+    format!("{LABEL_TAG}={label}")
+}
+
+impl Sprites {
+    fn sprite_url(&self, name: &str, rest: &[&str]) -> Result<reqwest::Url> {
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(ProtocolError::not_found("not a Sprite name"));
+        }
+        self.api.url(&[&["sprites", name][..], rest].concat())
+    }
+    /// The owner tag, as a Sprite label, on a shared account.
+    fn owner_label(&self) -> Option<String> {
+        (self.ownership == Ownership::SharedAccount).then(|| format!("{OWNER}={}", self.name))
+    }
+    /// One call that answers with a stream of lines, read to its end: an
+    /// `error` line is the call's error, whatever the status said.
+    async fn stream(&self, method: Method, url: reqwest::Url, body: Body, c: &Credentials, seconds: u64) -> Result<Vec<Line>> {
+        let operation = operation(&method, &url);
+        let response = self.api.send_within(method, url, body, c, true, &[], Some(Duration::from_secs(seconds))).await?;
+        if !response.status().is_success() {
+            return Err(self.api.failure(&operation, &response));
+        }
+        lines(&operation, response.body())
+    }
+    /// A row as Sprites gives it; `policy` is the Sprite's network rules,
+    /// when read.
+    fn environment(&self, v: Sprite, policy: Option<Policy>) -> Result<Environment> {
+        let mut state = kit::observe(STATES, &v.status);
+        cause(&mut state, v.stop_reason.as_ref());
+        let label = v.labels.iter().find_map(|l| l.strip_prefix(&format!("{LABEL_TAG}="))).map(str::to_owned);
+        let owner = self.owner_label();
+        let tags = owner.filter(|owner| v.labels.contains(owner)).map(|_| {
+            let label = label.iter().map(|label| (LABEL_TAG.to_owned(), label.clone()));
+            [(OWNER.to_owned(), self.name.clone())].into_iter().chain(label).collect()
+        });
+        let granted = v.config.as_ref().and_then(|c| match (c.max_cpus, c.max_ram_gb, c.max_disk_gb) {
+            (Some(cpus), Some(ram), Some(disk)) if cpus > 0.0 && ram > 0.0 && disk > 0.0 => {
+                Some(Size { cpus, memory_bytes: (ram * GIB as f64) as u64, disk_bytes: Some((disk * GIB as f64) as u64) })
+            }
+            _ => None,
+        });
+        let rules = policy.map(|p| p.rules).filter(|rules| !rules.is_empty());
+        let words = reason(&v);
+        Ok(Environment {
+            id: v.name.into(),
+            label,
+            provider: self.name.clone(),
+            state,
+            granted_size: granted,
+            // Sprites states the rules it holds for the Sprite, and enforces
+            // them outside the guest.
+            egress: if rules.is_some() { Enforcement::Enforced } else { Enforcement::Advisory },
+            platform: Some(Platform::new("linux", "amd64")),
+            egress_measured: false,
+            egress_policy: rules.map(|r| kit::digest(&Value::Array(r).to_string())),
+            timestamp: v.updated_at_ms.and_then(chrono::DateTime::from_timestamp_millis).map(Into::into),
+            vendor: Some(VendorState { state: v.status.into(), reason: words, tags }),
+            mounts: None,
+        })
+    }
+    /// The Sprite and its network rules, as Sprites states them.
+    async fn read(&self, name: &str, c: &Credentials) -> Result<Environment> {
+        let sprite: Sprite = self.api.get(self.sprite_url(name, &[])?, c).await?;
+        let policy: Policy = self.api.get(self.sprite_url(name, &["policy", "network"])?, c).await?;
+        self.environment(sprite, Some(policy))
+    }
+    /// Start a Sprite, to the stream's last line.
+    async fn start(&self, name: &str, c: &Credentials) -> Result<()> {
+        let lines = self.stream(Method::POST, self.sprite_url(name, &["start"])?, Body::None, c, self.settings.lifecycle_seconds).await?;
+        match lines.last() {
+            Some(Line::SpriteResumed {} | Line::Vm {}) => Ok(()),
+            _ => Err(SPRITES.incomplete("start")),
+        }
+    }
+}
+
+/// The lines of a stream answer; an `error` line is the call's error.
+fn lines(operation: &str, body: &[u8]) -> Result<Vec<Line>> {
+    let mut lines = Vec::new();
+    for line in body.split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
+        let value: Value = serde_json::from_slice(line).map_err(|_| SPRITES.incomplete(operation))?;
+        // A create may answer with the Sprite itself, which is no stream line.
+        if value.get("type").is_none() {
+            continue;
+        }
+        match serde_json::from_value::<Line>(value).map_err(|_| SPRITES.incomplete(operation))? {
+            Line::Error { error, code } => return Err(stream_error(operation, error.as_ref(), code.as_deref())),
+            line => lines.push(line),
+        }
+    }
+    Ok(lines)
+}
+
+/// Who stopped a Sprite, where Sprites states it: `stop_reason` names a spend
+/// limit. The trial saw every stop and restart cause null: null is no cause.
+fn cause(state: &mut Observation, stop_reason: Option<&Reason>) {
+    if let Observation::Stopped { cause: cause @ None } = state
+        && stop_reason.and_then(|r| r.reason.as_deref()) == Some("spend_limit")
+    {
+        *cause = Some(StopCause::PausedByProvider);
+    }
+}
+/// Sprites' own words on a row: its last error, why it is stopped, and how
+/// it last started or stopped, when it says.
+fn reason(v: &Sprite) -> Option<String> {
+    let mut words = Vec::new();
+    if let Some(error) = &v.last_error_message {
+        words.push(error.clone());
+    }
+    if let Some(reason) = v.stop_reason.as_ref().and_then(|r| r.reason.as_ref()) {
+        words.push(format!("stopped: {reason}"));
+    }
+    if let Some(reason) = v.last_stop.as_ref().and_then(|r| r.reason.as_ref()) {
+        words.push(format!("last stop: {reason}"));
+    }
+    if let Some(start) = &v.last_start
+        && start.resumed == Some(false)
+    {
+        let from = start.from.as_deref().unwrap_or("an unstated status");
+        let why = start.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+        words.push(format!("last start booted from {from}{why}"));
+    }
+    (!words.is_empty()).then(|| cut(&words.join("; "), EXPLANATION_CHARS))
+}
+
+#[async_trait]
+impl Provider for Sprites {
+    fn capabilities(&self) -> Capabilities {
+        let remote = kit::remote_sandbox(egress_model());
+        Capabilities {
+            suspend_resume: true,
+            // Suspend keeps processes and memory: the trial saw the same PID,
+            // memory and boot id after resume, with a network policy too,
+            // though Sprites' documentation says a Sprite with one cannot
+            // suspend. `suspend` checks what Sprites says each time.
+            suspend_preserves_memory: Some(true),
+            bootstrap: BootstrapRoute::Upload,
+            // A provision of a label names the Sprite already made for it.
+            exclusive_label: true,
+            // Sprites pulls linux/amd64 only.
+            platforms: vec![Platform::new("linux", "amd64")],
+            // A public image by digest; private registry login is untested.
+            image_routes: vec![ImageRoute::RegistryPull {
+                auth: RegistryAuthKind::Anonymous,
+                registration: CredentialRegistration::NotRequired,
+                digest_references: true,
+                tools_layer: ToolsLayer::Upload,
+            }],
+            // Sprites resumes by name alone. Nothing else is guaranteed: a
+            // create answers before the Sprite runs, a second one is refused,
+            // and list reaches the whole organization.
+            semantics: Semantics { token_is_id: true, ..Semantics::default() },
+            // No transparent_proxy route: the agent captures egress with
+            // nftables `redirect`, which the Sprites kernel lacks (`dnat to
+            // 127.0.0.1:PORT` works).
+            ..remote
+        }
+    }
+    /// Sprites' changefeed: drydockd opens it, lists, and opens it again.
+    fn ways_in(&self) -> Vec<WayIn> {
+        vec![WayIn::Feed { heartbeat_ms: Some(HEARTBEAT_MS) }]
+    }
+    fn operations(&self) -> Operations<'_> {
+        Operations {
+            exec: Some(self),
+            files: Some(self),
+            suspend_resume: Some(self),
+            events: Some(self),
+            feed: Some(self),
+            ..Operations::default()
+        }
+    }
+    /// Sprites pulls the image by digest at create.
+    async fn prepare(&self, r: PrepareRequest, _: &Credentials) -> Result<Prepared> {
+        let (_, platform) = check_prepare(SPRITES, &r, &[ImageRouteKind::RegistryPull], &Platform::new("linux", "amd64"))?;
+        if r.image_pull.is_some() {
+            return Err(refused("Sprites' private registry login is untested, so drydock sends it none"));
+        }
+        Ok(Prepared {
+            provider: self.name.clone(),
+            id: r.image_digest.clone(),
+            platform,
+            image_digest: r.image_digest,
+            tools_digest: r.tools_digest,
+        })
+    }
+    /// Create stopped, then the network rules, then start: a Sprite with
+    /// rules never runs a moment without them. Rules set on a running Sprite
+    /// that had none cold-restart it, losing its memory, and removing a
+    /// running Sprite's last rules opens its egress, so the module never
+    /// changes a running Sprite's rules from none or to none.
+    async fn provision(&self, r: ProvisionRequest, c: &Credentials) -> ProvisionResult {
+        check_prepared(SPRITES, &self.name, &r.prepared, &r.prepared.image_digest)?;
+        let mut config = limits(&r.size)?;
+        let rules = rules(&r.egress)?;
+        let name = sprite_name(&self.name, &r.label);
+        config["image_url"] = json!(r.prepared.image_digest);
+        // Idle, a Sprite suspends with its processes rather than warm-stopping
+        // without them.
+        config["auto_idle"] = json!("suspend");
+        if let Some(seconds) = self.settings.idle_seconds {
+            config["idle_timeout_ms"] = json!(seconds * 1000);
+        }
+        if let Some(init) = &self.settings.init {
+            config["init"] = json!(init);
+        }
+        let labels: Vec<String> = [label_tag(&r.label)].into_iter().chain(self.owner_label()).collect();
+        let body = json!({"name": name, "labels": labels, "start": false, "config": config});
+        let url = self.api.url(&["sprites"])?;
+        // Sprites may answer 201 with the Sprite, or stream: either way an
+        // error line is the create's failure.
+        let created = self.stream(Method::POST, url, Body::json(&body)?, c, self.settings.create_seconds).await;
+        match created {
+            Err(ProtocolError::Conflict { .. }) => return self.existing(&name, rules.is_some(), c).await,
+            Err(error) => return Err(ProvisionFailure::creating(error)),
+            Ok(_) => {}
+        }
+        let left = |error| ProvisionFailure { error, left: Left::Made { provider: self.name.clone(), id: name.clone() } };
+        if let Some(rules) = rules {
+            let url = self.sprite_url(&name, &["policy", "network"]).map_err(left)?;
+            let body = Body::json(&json!({"rules": rules})).map_err(left)?;
+            self.api.call::<Value>(Method::POST, url, body, c).await.map_err(left)?;
+        }
+        self.start(&name, c).await.map_err(left)?;
+        Ok(Provisioned::Created(self.read(&name, c).await.map_err(left)?))
+    }
+    /// Every Sprite in the organization, every page; Sprites' list takes no
+    /// label filter, so drydockd filters by tag.
+    async fn list(&self, c: &Credentials) -> Result<Vec<Environment>> {
+        let mut url = self.api.url(&["sprites"])?;
+        url.query_pairs_mut().append_pair("max_results", &PAGE.to_string());
+        let paging = Paging { rows: Some("sprites"), cursor: "continuation_token", next: Next::Body(&["next_continuation_token"]) };
+        let sprites: Vec<Sprite> = self.api.paged(url, &paging, c).await?;
+        sprites.into_iter().map(|s| self.environment(s, None)).collect()
+    }
+    async fn inspect(&self, id: &str, c: &Credentials) -> Result<Environment> {
+        self.read(id, c).await
+    }
+    async fn destroy(&self, id: &str, c: &Credentials) -> Result<()> {
+        self.api.call::<Value>(Method::DELETE, self.sprite_url(id, &[])?, Body::None, c).await.map(drop)
+    }
+    async fn reach(&self, id: &str, _: &Credentials) -> Result<Reach> {
+        Ok(Reach::relay(&self.name, id))
+    }
+    /// The agent's bridge, run on Sprites' exec WebSocket: its stdin and
+    /// stdout are the relay. Sprites 2 has no TCP proxy. Exec starts a
+    /// stopped Sprite.
+    async fn relay(&self, id: &str, c: &Credentials) -> Result<ByteStream> {
+        let mut url = self.sprite_url(id, &["exec"])?;
+        url.query_pairs_mut().append_pair("cmd", AGENT).append_pair("cmd", "--bridge").append_pair("user", "root");
+        url.set_scheme("wss").map_err(|_| SPRITES.bad_response())?;
+        let mut headers = HeaderMap::from_iter([(http::header::AUTHORIZATION, self.api.key(c)?)]);
+        headers.extend(self.api.headers().iter().cloned());
+        let socket = self.dialer.dial(url.as_str(), headers).await.map_err(|error| match error {
+            DialError::Refused { status, body } => {
+                classify(&Failure { vendor: SPRITES, operation: "exec WebSocket", status, body: body.as_bytes(), retry_after: None })
+            }
+            DialError::Io(error) => ProtocolError::Unavailable {
+                reason: "Sprites exec WebSocket transport failed".into(),
+                retry_after: None,
+                provider_error: Some(error.to_string()),
+            },
+        })?;
+        Ok(binary(socket, FRAMING))
+    }
+}
+
+/// Sprites' exec WebSocket without a TTY: each binary message starts with
+/// its stream, 0 stdin and 4 stdin's end (sent), 1 stdout and 2 stderr, and
+/// 3 the exit, with its status.
+const FRAMING: BinaryFraming = BinaryFraming {
+    vendor: SPRITES,
+    stdin: |bytes| if bytes.is_empty() { vec![4] } else { [&[0][..], bytes].concat() },
+    output: |frame| match frame.split_first() {
+        Some((1, bytes)) => Some(Frame::Stdout(bytes.to_vec())),
+        Some((2, _)) => Some(Frame::Other),
+        Some((3, _)) => Some(Frame::End),
+        _ => None,
+    },
+};
+
+/// Suspend, and start to resume: Sprites has no resume call, and starts a
+/// suspended Sprite where it was. Sprites keys by name, so the token is it.
+#[async_trait]
+impl SuspendResume for Sprites {
+    /// A suspend that could not keep the Sprite's memory warm-stops it
+    /// instead and says why; that is not a suspend, and is refused in
+    /// Sprites' words.
+    async fn suspend(&self, id: &str, c: &Credentials) -> Result<ResumeToken> {
+        let lines = self.stream(Method::POST, self.sprite_url(id, &["suspend"])?, Body::None, c, self.settings.lifecycle_seconds).await?;
+        match lines.last() {
+            Some(Line::SpriteStopped { status: Some(status), .. }) if status == "suspended" => Ok(ResumeToken { token: Secret::new(id) }),
+            Some(Line::SpriteStopped { status, reason }) => Err(ProtocolError::Refused {
+                reason: format!(
+                    "{SPRITES} did not suspend Sprite {id}: it is {} ({}), without its processes",
+                    status.as_deref().unwrap_or("stopped"),
+                    reason.as_deref().unwrap_or("no reason given"),
+                ),
+            }),
+            _ => Err(SPRITES.incomplete("suspend")),
+        }
+    }
+    /// A start that booted rather than carried on says so on the Sprite
+    /// (`last_start`), which rows report.
+    async fn resume(&self, id: &str, _: ResumeToken, c: &Credentials) -> Result<()> {
+        self.start(id, c).await
+    }
+}
+
+impl Sprites {
+    /// The Sprite already named for a label, as Sprites holds it. One with
+    /// rules where none were asked for, or none where rules were, is not the
+    /// one asked for: a provision that failed before its rules went on can
+    /// leave one, and exec would start it with open egress.
+    async fn existing(&self, name: &str, limited: bool, c: &Credentials) -> ProvisionResult {
+        let left = || Left::Made { provider: self.name.clone(), id: name.to_owned() };
+        let row = self.read(name, c).await.map_err(|error| ProvisionFailure { error, left: left() })?;
+        if (row.egress == Enforcement::Enforced) != limited {
+            let held = if limited { "no network rules" } else { "network rules" };
+            let error = ProtocolError::Conflict { reason: format!("Sprite {name} holds this label with {held}, unlike this request") };
+            return Err(ProvisionFailure { error, left: left() });
+        }
+        Ok(Provisioned::Existing(row))
+    }
+    /// One exec to its end, as root: Sprites streams the output as text
+    /// lines and ends with the exit, or an error.
+    async fn command(&self, id: &str, argv: &[String], env: BTreeMap<&str, String>, c: &Credentials) -> Result<GuestOutput> {
+        let timeout_ms = self.settings.exec_seconds.saturating_mul(1000).min(600_000);
+        let mut body = json!({"argv": argv, "user": "root", "timeout_ms": timeout_ms, "max_output_bytes": OUTPUT_BYTES});
+        if !env.is_empty() {
+            body["env"] = json!(env);
+        }
+        let url = self.sprite_url(id, &["exec"])?;
+        let operation = operation(&Method::POST, &url);
+        // The command's timeout is Sprites'; the request outlives it to hear the end.
+        let response = self
+            .api
+            .send_within(Method::POST, url, Body::json(&body)?, c, true, &[], Some(Duration::from_millis(timeout_ms + 30_000)))
+            .await?;
+        if !response.status().is_success() {
+            return Err(self.api.failure(&operation, &response));
+        }
+        let mut output = GuestOutput::default();
+        for line in response.body().split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
+            match serde_json::from_slice::<Line>(line).map_err(|_| SPRITES.incomplete(&operation))? {
+                Line::Stdout { data } => output.chunks.push((false, data.into_bytes())),
+                Line::Stderr { data } => output.chunks.push((true, data.into_bytes())),
+                Line::Exec { exit_status, truncated } => {
+                    output.exit = exit_status.map(|c| i32::try_from(c).unwrap_or(-1));
+                    if truncated {
+                        output.note = Some("Sprites kept only part of the command's output".into());
+                    }
+                    return Ok(output);
+                }
+                Line::Error { error, code } => {
+                    let text = error.as_ref().and_then(|e| e.get("code")).and_then(Value::as_str).or(code.as_deref());
+                    if text == Some("exec_timeout") {
+                        output.timed_out = true;
+                        return Ok(output);
+                    }
+                    return Err(stream_error(&operation, error.as_ref(), code.as_deref()));
+                }
+                _ => {}
+            }
+        }
+        output.note = Some("Sprites' exec stream ended before the command's exit".into());
+        Ok(output)
+    }
+}
+
+/// Sprites' exec takes an argv; the guest's commands run as root, and a
+/// user's command as root only (the user field's form is undocumented).
+#[async_trait]
+impl Guest for Sprites {
+    fn vendor(&self) -> Vendor {
+        SPRITES
+    }
+    async fn run(&self, id: &str, script: &str, env: BTreeMap<&str, String>, c: &Credentials) -> Result<GuestOutput> {
+        self.run_argv(id, &["sh".into(), "-c".into(), script.into()], env, c).await
+    }
+    async fn run_argv(&self, id: &str, argv: &[String], env: BTreeMap<&str, String>, c: &Credentials) -> Result<GuestOutput> {
+        self.command(id, argv, env, c).await
+    }
+}
+#[async_trait]
+impl Exec for Sprites {
+    async fn exec(&self, id: &str, r: ExecRequest, c: &Credentials) -> Result<ByteStream> {
+        Guest::exec(self, id, r, c).await
+    }
+}
+
+/// One write; Sprites makes the parents, and the owner is always root.
+#[async_trait]
+impl GuestFiles for Sprites {
+    async fn put(&self, id: &str, file: GuestFile, bytes: Bytes, c: &Credentials) -> Result<()> {
+        if bytes.len() > FILE_BYTES {
+            return Err(refused("Sprites writes files of at most 16 MiB"));
+        }
+        let mut url = self.sprite_url(id, &["fs", "write"])?;
+        url.query_pairs_mut()
+            .append_pair("path", &file.path)
+            .append_pair("mode", &format!("{:04o}", file.mode))
+            .append_pair("mkdirParents", "true");
+        let deadline = Duration::from_secs(self.settings.upload_seconds);
+        self.api.call_within::<Value>(Method::PUT, url, Body::Bytes(bytes, "application/octet-stream"), c, deadline).await.map(drop)
+    }
+}
+
+/// The changefeed, narrowed to the instance's Sprites on a shared account.
+#[async_trait]
+impl VendorFeed for Sprites {
+    async fn open(&self, c: &Credentials) -> Result<ByteStream> {
+        let mut url = self.api.url(&["changefeed"])?;
+        if let Some(owner) = self.owner_label() {
+            url.query_pairs_mut().append_pair("label", &owner);
+        }
+        let operation = operation(&Method::GET, &url);
+        let mut request = reqwest::Request::new(Method::GET, url);
+        // The client's own deadline would end the stream: Sprites ends it within the hour.
+        *request.timeout_mut() = Some(FEED);
+        request.headers_mut().insert(http::header::AUTHORIZATION, self.api.key(c)?);
+        request.headers_mut().extend(self.api.headers().iter().cloned());
+        let label = rigging_http_client::http_channel_label(request.method().as_str(), request.url().as_str());
+        let response = self.api.http().execute_streaming(request, &label).await.map_err(|error| ProtocolError::Unavailable {
+            reason: format!("{SPRITES} {operation} transport failed"),
+            retry_after: None,
+            provider_error: Some(error),
+        })?;
+        let (head, mut body) = response.into_parts();
+        if !head.status.is_success() {
+            let mut text = Vec::new();
+            while let Ok(Some(chunk)) = body.chunk().await {
+                text.extend_from_slice(&chunk);
+                if text.len() > 64 << 10 {
+                    break;
+                }
+            }
+            let failure = Failure { vendor: SPRITES, operation: &operation, status: head.status.as_u16(), body: &text, retry_after: None };
+            return Err(classify(&failure));
+        }
+        Ok(feed::stream(body))
+    }
+}
+
+/// What one changefeed line says: a Sprite's whole record, or its deletion.
+#[async_trait]
+impl VendorEvents for Sprites {
+    async fn event(&self, delivery: VendorDelivery) -> Result<Vec<VendorObservation>> {
+        let line: Line = serde_json::from_value(delivery.body).map_err(|_| SPRITES.incomplete("changefeed"))?;
+        Ok(match line {
+            Line::Sprite { sprite } => {
+                let row = self.environment(*sprite, None)?;
+                vec![VendorObservation {
+                    id: row.id,
+                    state: Some(row.state),
+                    vendor: row.vendor.ok_or_else(|| SPRITES.bad_response())?,
+                    timestamp: row.timestamp,
+                }]
+            }
+            // A deletion states no time; Sprites says nothing of who deleted it.
+            Line::SpriteDeleted { name } => vec![VendorObservation {
+                id: name.into(),
+                state: Some(Observation::Gone { cause: None }),
+                vendor: VendorState { state: "sprite_deleted".into(), reason: None, tags: None },
+                timestamp: None,
+            }],
+            // The feed's own failure: drydockd opens it again, and lists.
+            Line::Error { error, code } => {
+                return Err(ProtocolError::unavailable(stream_error("changefeed", error.as_ref(), code.as_deref()).to_string(), None));
+            }
+            _ => vec![],
+        })
+    }
+}
+
+/// A streaming body as a byte stream drydock reads; what it writes goes nowhere.
+mod feed {
+    use crate::module::ByteStream;
+    use rigging_http_client::StreamingBody;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    pub fn stream(body: StreamingBody) -> ByteStream {
+        let chunks = futures::stream::unfold(Some(body), |body| async move {
+            let mut body = body?;
+            match body.chunk().await {
+                Ok(Some(chunk)) => Some((Ok(chunk), Some(body))),
+                Ok(None) => None,
+                Err(error) => Some((Err(std::io::Error::other(error)), None)),
+            }
+        });
+        Box::new(ReadOnly(tokio_util::io::StreamReader::new(Box::pin(chunks))))
+    }
+    struct ReadOnly<R>(R);
+    impl<R: AsyncRead + Unpin> AsyncRead for ReadOnly<R> {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    impl<R: Unpin> AsyncWrite for ReadOnly<R> {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+}
