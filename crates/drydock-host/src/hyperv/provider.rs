@@ -898,9 +898,12 @@ impl SuspendResume for HyperV {
             Some((State::Paused, system, _)) => {
                 // A save left by a suspend that could not end the compute
                 // system goes stale as soon as the VM runs again.
+                // Best-effort: suspend clears a marker left on a running VM.
                 for stale in [SAVED_COMPLETE, SAVED] {
                     match tokio::fs::remove_file(dir.join(stale)).await {
-                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_failure("removing a stale saved state")(e)),
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            tracing::warn!(%id, %error, file = stale, "cannot remove a stale saved state");
+                        }
                         _ => {}
                     }
                 }
