@@ -30,8 +30,9 @@ use futures::{SinkExt, StreamExt};
 use rigging_replay_testkit::http_contract::StandIn;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -70,6 +71,12 @@ struct Vendor {
     create_answer: Option<&'static str>,
     /// When set, reading this Sprite's network rules is a 503.
     policy_unavailable: Option<String>,
+    /// Sprites whose rules are being changed, which refuses another change.
+    updating: BTreeSet<String>,
+    /// Sprites whose feed line says only their status changed, as Sprites'
+    /// `stopping` and `warm_stopped` lines did live on 2026-12-12, their
+    /// `updated_at_ms` the record's time before.
+    untimed: BTreeSet<String>,
     clock: i64,
 }
 type Shared = Arc<Mutex<Vendor>>;
@@ -162,6 +169,9 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
     let json_body = || serde_json::from_slice::<Value>(&bytes).ok().filter(|_| content_type.starts_with("application/json"));
     let path: Vec<String> = parts.uri.path().trim_start_matches('/').split('/').map(str::to_owned).collect();
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    if let ("POST", ["v1", "sprites", name, "policy", "network"]) = (parts.method.as_str(), &path[..]) {
+        return put_rules(&vendor, name, json_body()).await;
+    }
     let mut v = vendor.lock().unwrap();
     v.clock += 1;
     let now = v.clock;
@@ -248,21 +258,6 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
             refusal(StatusCode::SERVICE_UNAVAILABLE, "control_plane_unavailable", "try again")
         }
         ("GET", ["v1", "sprites", name, "policy", "network"]) => axum::Json(json!({"rules": v.sprites[*name].rules})).into_response(),
-        ("POST", ["v1", "sprites", name, "policy", "network"]) => {
-            let Some(body) = json_body() else { return refusal(StatusCode::BAD_REQUEST, "invalid_request", "a JSON body") };
-            let rules: Vec<Value> = serde_json::from_value(body["rules"].clone()).unwrap_or_default();
-            if let Some(Err(code)) = rules.iter().map(valid_rule).find(std::result::Result::is_err) {
-                return refusal(StatusCode::BAD_REQUEST, code, "a rule Sprites does not take");
-            }
-            let status = v.sprites[*name].status.clone();
-            v.log.push(format!("rules {name} {status}"));
-            // "Adding the first rules or removing all of them cold-restarts the Sprite."
-            if status == "running" && v.sprites[*name].rules.is_empty() != rules.is_empty() {
-                v.log.push(format!("cold restart {name}"));
-            }
-            v.sprites.get_mut(*name).unwrap().rules = rules.clone();
-            axum::Json(json!({"rules": rules})).into_response()
-        }
         ("POST", ["v1", "sprites", name, "start"]) => {
             let boots = v.start_boots.clone();
             let held = v.sprites.get_mut(*name).unwrap();
@@ -355,7 +350,8 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
             let mut lines = vec![json!({"type": "changefeed_status", "status": "following"})];
             for (name, held) in &v.sprites {
                 if label.as_ref().is_none_or(|l| held.labels.contains(l)) {
-                    lines.push(json!({"type": "sprite", "sprite": record(name, held), "changed": ["status"]}));
+                    let changed = if v.untimed.contains(name) { json!(["status"]) } else { json!(["status", "updated_at_ms"]) };
+                    lines.push(json!({"type": "sprite", "sprite": record(name, held), "changed": changed}));
                 }
             }
             lines.push(json!({"type": "heartbeat", "at_ms": now}));
@@ -365,6 +361,38 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
         }
         _ => refusal(StatusCode::NOT_FOUND, "not_found", "no such route"),
     }
+}
+
+/// A Sprite's new rules. The change takes a while, and Sprites refuses
+/// another change of the Sprite's rules meanwhile, as it did live on
+/// 2026-12-12: 409 `network_policy_update_in_progress`.
+async fn put_rules(vendor: &Shared, name: &str, body: Option<Value>) -> Response {
+    let Some(body) = body else { return refusal(StatusCode::BAD_REQUEST, "invalid_request", "a JSON body") };
+    let rules: Vec<Value> = serde_json::from_value(body["rules"].clone()).unwrap_or_default();
+    if let Some(Err(code)) = rules.iter().map(valid_rule).find(std::result::Result::is_err) {
+        return refusal(StatusCode::BAD_REQUEST, code, "a rule Sprites does not take");
+    }
+    {
+        let mut v = vendor.lock().unwrap();
+        if !v.sprites.contains_key(name) {
+            return refusal(StatusCode::NOT_FOUND, "sprite_not_found", "no such Sprite");
+        }
+        if !v.updating.insert(name.to_owned()) {
+            v.log.push(format!("rules {name} refused: in progress"));
+            return refusal(StatusCode::CONFLICT, "network_policy_update_in_progress", "a network policy update is in progress");
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut v = vendor.lock().unwrap();
+    v.updating.remove(name);
+    let status = v.sprites[name].status.clone();
+    v.log.push(format!("rules {name} {status}"));
+    // "Adding the first rules or removing all of them cold-restarts the Sprite."
+    if status == "running" && v.sprites[name].rules.is_empty() != rules.is_empty() {
+        v.log.push(format!("cold restart {name}"));
+    }
+    v.sprites.get_mut(name).unwrap().rules = rules.clone();
+    axum::Json(json!({"rules": rules})).into_response()
 }
 
 /// Sprites' exec WebSocket, as its reference describes it without a TTY:
@@ -525,9 +553,51 @@ async fn a_second_provision_of_a_label_finds_its_sprite() {
     assert_eq!(h.log().iter().filter(|l| l.starts_with("create")).count(), 1);
 }
 
-// A Sprite named for the label without the rules asked for (as a launch
-// that failed before its rules leaves one) is a conflict, not the Sprite
-// asked for, and nothing starts it.
+// Concurrent provisions of a label converge on the one Sprite. Sprites
+// refuses the second create, and refuses a second change of the Sprite's
+// rules while one is in flight; whichever provision is refused leaves the
+// rest to the other and reports the Sprite starting, for drydockd to wait
+// on. The rules go on once, before the one start.
+#[tokio::test]
+async fn concurrent_provisions_of_a_label_converge_on_one_sprite() {
+    let h = sprites("shared_account").await;
+    let key = key();
+    let (a, b) = tokio::join!(
+        h.provider.provision(request("vessel", deny(&["pypi.org"])), &key),
+        h.provider.provision(request("vessel", deny(&["pypi.org"])), &key),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let created = [&a, &b].iter().filter(|p| matches!(p, Provisioned::Created(_))).count();
+    let (a, b) = (a.into_inner(), b.into_inner());
+    assert_eq!((created, a.id == b.id), (1, true), "{a:?} {b:?}");
+    assert!([&a.state, &b.state].contains(&&Observation::Transitioning { phase: TransitionPhase::Starting }), "{a:?} {b:?}");
+    let log = h.log();
+    let name = &a.id;
+    assert!(log.contains(&format!("rules {name} refused: in progress")), "{log:?}");
+    let steps: Vec<_> = log.iter().filter(|l| l.starts_with(&format!("rules {name} cold")) || l.starts_with("start")).collect();
+    assert_eq!(steps, [&format!("rules {name} cold"), &format!("start {name} rules=1")]);
+}
+
+// A Sprite named for the label that has never started is a launch cut
+// short: a provision of the label finishes it, rules first.
+#[tokio::test]
+async fn a_launch_cut_short_is_finished_by_the_next_provision() {
+    let h = sprites("shared_account").await;
+    let row = h.provision("vessel", EgressRequest::Open).await;
+    {
+        let mut v = h.vendor.lock().unwrap();
+        let held = v.sprites.get_mut(&row.id).unwrap();
+        (held.status, held.last_start) = ("cold".into(), None);
+        v.log.clear();
+    }
+    let again = h.provider.provision(request("vessel", deny(&["pypi.org"])), &key()).await.unwrap();
+    let Provisioned::Existing(again) = again else { panic!("{again:?}") };
+    assert_eq!((again.state, again.egress), (Observation::Running, Enforcement::Enforced));
+    assert_eq!(h.log(), [format!("rules {} cold", row.id), format!("start {} rules=1", row.id)]);
+}
+
+// A Sprite named for the label that has started without the rules asked
+// for is a conflict, not the Sprite asked for, and nothing starts it.
 #[tokio::test]
 async fn a_sprite_without_the_rules_asked_for_is_a_conflict() {
     let h = sprites("shared_account").await;
@@ -706,17 +776,40 @@ async fn causes_are_reported_only_where_sprites_states_them() {
         (held.status, held.stop_reason, held.last_stop) = (status.into(), stop_reason, Some(json!({"reason": null})));
     };
     state("warm", None);
-    assert_eq!(h.provider.inspect(&row.id, &key()).await.unwrap().state, Observation::Stopped { cause: None, kept: None });
+    assert_eq!(h.provider.inspect(&row.id, &key()).await.unwrap().state, Observation::Stopped { cause: None, kept: Some(Kept::Disk) });
     state("cold", Some(json!({"at": null, "reason": "spend_limit"})));
     assert_eq!(
         h.provider.inspect(&row.id, &key()).await.unwrap().state,
-        Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: None }
+        Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: Some(Kept::Disk) }
     );
     state("paused", None);
     assert_eq!(
         h.provider.inspect(&row.id, &key()).await.unwrap().state,
-        Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: None }
+        Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: Some(Kept::Memory) }
     );
+}
+
+// What a stopped Sprite kept is what Sprites' documentation says of its
+// status: warm-stopped and stopped keep the disk, suspended keeps memory.
+// A requested suspend passes through warm_stopped, which kept the disk.
+#[tokio::test]
+async fn a_stopped_row_says_what_its_status_keeps() {
+    let h = sprites("shared_account").await;
+    let row = h.provision("vessel", EgressRequest::Open).await;
+    let ports = h.provider.operations();
+    for (status, kept) in [("warm_stopped", Kept::Disk), ("stopped", Kept::Disk), ("suspended", Kept::Memory)] {
+        let mut sprite = json!({"name": row.id, "status": status, "labels": [], "updated_at_ms": 1});
+        sprite["labels"] = json!(h.held(&row.id).labels);
+        let delivery = VendorDelivery {
+            event: "feed".into(),
+            delivery_id: status.into(),
+            received_at: chrono::Utc::now().into(),
+            body: json!({"type": "sprite", "sprite": sprite, "changed": ["status"]}),
+        };
+        let observed = ports.events.unwrap().event(delivery).await.unwrap();
+        assert_eq!(observed[0].state, Some(Observation::Stopped { cause: None, kept: Some(kept) }), "{status}");
+    }
+    assert_eq!(h.provider.capabilities().stop_keeps, [Kept::Memory, Kept::Disk]);
 }
 
 // Exec runs the argv as root and reads Sprites' NDJSON lines: output, then
@@ -781,16 +874,27 @@ async fn the_relay_is_the_agents_bridge_on_the_exec_websocket() {
     assert_eq!(uri, format!("/v1/sprites/{}/exec?cmd=%2Fopt%2Fdrydock%2Fdrydock-agent&cmd=--bridge&user=root", row.id));
 }
 
+fn kit_stopping() -> Observation {
+    Observation::Transitioning { phase: TransitionPhase::Stopping }
+}
+
 // The changefeed is opened narrowed to the instance's label, which Sprites
-// honours there. A Sprite's record is its state at its update time; a
+// honours there. A Sprite's record is its state, at its update time when
+// the line says that time changed with it; a
 // deletion is gone with no cause; heartbeats and the feed's own status say
 // nothing; an error line is unavailable.
 #[tokio::test]
 async fn the_changefeed_is_read_line_by_line() {
     let h = sprites("shared_account").await;
     let row = h.provision("vessel", EgressRequest::Open).await;
+    let stopping = h.provision("stopping", EgressRequest::Open).await;
     let foreign = Held { labels: vec!["web".into()], ..h.held(&row.id) };
-    h.vendor.lock().unwrap().sprites.insert("someone-else".into(), foreign);
+    {
+        let mut v = h.vendor.lock().unwrap();
+        v.sprites.insert("someone-else".into(), foreign);
+        v.sprites.get_mut(&stopping.id).unwrap().status = "stopping".into();
+        v.untimed.insert(stopping.id.clone());
+    }
     let ports = h.provider.operations();
     let mut text = String::new();
     ports.feed.unwrap().open(&key()).await.unwrap().read_to_string(&mut text).await.unwrap();
@@ -805,11 +909,14 @@ async fn the_changefeed_is_read_line_by_line() {
         observations.extend(ports.events.unwrap().event(delivery).await.unwrap());
     }
     let held = h.held(&row.id);
-    assert_eq!(observations.len(), 2, "{observations:?}");
-    assert_eq!((observations[0].id.as_str(), &observations[0].state), (row.id.as_str(), &Some(Observation::Running)));
-    assert_eq!(observations[0].timestamp, chrono::DateTime::from_timestamp_millis(held.updated_at_ms).map(Into::into));
-    assert_eq!(observations[0].vendor.tags.as_ref().unwrap()[OWNER_TAG], "fly");
-    assert_eq!((observations[1].id.as_str(), &observations[1].state), ("gone", &Some(Observation::Gone { cause: None })));
+    let at = |id: &str| observations.iter().find(|o| o.id == id).unwrap();
+    assert_eq!(observations.len(), 3, "{observations:?}");
+    assert_eq!(at(&row.id).state, Some(Observation::Running));
+    assert_eq!(at(&row.id).timestamp, chrono::DateTime::from_timestamp_millis(held.updated_at_ms).map(Into::into));
+    assert_eq!(at(&row.id).vendor.tags.as_ref().unwrap()[OWNER_TAG], "fly");
+    // A line that does not say the record's time changed states no time.
+    assert_eq!((&at(&stopping.id).state, &at(&stopping.id).timestamp), (&Some(kit_stopping()), &None));
+    assert_eq!(at("gone").state, Some(Observation::Gone { cause: None }));
     // The feed's own failure is the delivery's: drydockd opens it again.
     let failed = VendorDelivery {
         event: "feed".into(),
