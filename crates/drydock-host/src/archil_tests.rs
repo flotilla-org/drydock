@@ -516,7 +516,7 @@ async fn inspect_states_the_policy_and_archils_words() {
     let words = "session reached its 24 hour limit";
     archil.moved("a", "paused", Some(words));
     let environment = provider.inspect("a", &credentials()).await.unwrap();
-    assert_eq!(environment.state, Observation::Stopped { cause: None });
+    assert_eq!(environment.state, Observation::Stopped { cause: None, kept: None });
     let vendor = environment.vendor.unwrap();
     assert_eq!((vendor.state.as_str(), vendor.reason.as_deref()), ("paused", Some(words)));
     assert_eq!(environment.label.as_deref(), Some("a"));
