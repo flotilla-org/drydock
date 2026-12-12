@@ -1121,7 +1121,8 @@ mod feed {
 
     // A vendor with a feed: each open hands the test the stream's far end,
     // and opens and lists are recorded in order. A line `{"id", "state"}`
-    // says the environment is stopped or running.
+    // says the environment is stopped or running; a line `{"error"}` is the
+    // feed's own failure, as a vendor's error line is.
     struct Fed {
         inner: Arc<dyn Provider>,
         heartbeat_ms: Option<u64>,
@@ -1194,6 +1195,9 @@ mod feed {
     #[async_trait::async_trait]
     impl VendorEvents for Fed {
         async fn event(&self, delivery: VendorDelivery) -> Result<Vec<VendorObservation>> {
+            if let Some(error) = delivery.body["error"].as_str() {
+                return Err(ProtocolError::unavailable(error, None));
+            }
             let id = delivery.body["id"].as_str().unwrap().to_owned();
             let word = delivery.body["state"].as_str().unwrap().to_owned();
             let state = if word == "running" { Observation::Running } else { Observation::Stopped { cause: None, kept: None } };
@@ -1299,6 +1303,19 @@ mod feed {
             }
         }
         assert_eq!(kinds, [EventKind::Created, EventKind::Running { granted_size: None }, EventKind::Stopped { cause: None, kept: None }]);
+    }
+
+    // A line the module cannot deliver (a vendor's error line among them) is
+    // lost from the stream, so the feed is opened again, and listed after.
+    #[tokio::test(start_paused = true)]
+    async fn an_undeliverable_line_opens_the_feed_again() {
+        let (_, configured, mut h) = fed(None, true).await;
+        configured.unwrap();
+        h.host.credential("a", Secret::new("token")).await.unwrap();
+        assert_eq!((h.next().await, h.next().await), ("open", "list"));
+        let mut stream = h.streams.recv().await.unwrap();
+        stream.write_all(b"{\"error\":\"feed failed\"}\n").await.unwrap();
+        assert_eq!((h.next().await, h.next().await), ("open", "list"));
     }
 
     // A list that fails after the feed opened leaves a gap the feed cannot
