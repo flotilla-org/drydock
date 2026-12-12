@@ -60,15 +60,20 @@ const OWNER: &str = OWNER_TAG;
 /// Sprites' statuses, in both its vocabularies: a list or a get says
 /// `warm` and `cold`, its streams and changefeed `warm_stopped` and
 /// `stopped`. Who stopped a Sprite is read where Sprites states it (see
-/// [`cause`]); `paused` is a Fly operator's pause, as Sprites says.
+/// [`cause`]); `paused` is a Fly operator's pause, as Sprites says. What a
+/// stopped Sprite keeps is its documentation's (`ssh docs@sprites.dev`,
+/// START, STOP, AND SUSPEND: "Every status keeps the Sprite's files"):
+/// warm-stopped, "its processes are stopped", and stopped, "only its files
+/// are kept", keep the disk; suspended, "its processes are saved with their
+/// memory", and paused, "held in memory", keep memory.
 const STATES: StateTable = &[
     ("running", Observation::Running),
-    ("warm", Observation::Stopped { cause: None, kept: None }),
-    ("warm_stopped", Observation::Stopped { cause: None, kept: None }),
-    ("cold", Observation::Stopped { cause: None, kept: None }),
-    ("stopped", Observation::Stopped { cause: None, kept: None }),
-    ("suspended", Observation::Stopped { cause: None, kept: None }),
-    ("paused", Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: None }),
+    ("warm", Observation::Stopped { cause: None, kept: Some(Kept::Disk) }),
+    ("warm_stopped", Observation::Stopped { cause: None, kept: Some(Kept::Disk) }),
+    ("cold", Observation::Stopped { cause: None, kept: Some(Kept::Disk) }),
+    ("stopped", Observation::Stopped { cause: None, kept: Some(Kept::Disk) }),
+    ("suspended", Observation::Stopped { cause: None, kept: Some(Kept::Memory) }),
+    ("paused", Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: Some(Kept::Memory) }),
     ("booting", kit::starting()),
     ("resuming", kit::starting()),
     ("repairing", kit::starting()),
@@ -142,6 +147,9 @@ enum Line {
     },
     Sprite {
         sprite: Box<Sprite>,
+        /// The record's fields that changed since the feed last sent it.
+        #[serde(default)]
+        changed: Vec<String>,
     },
     SpriteDeleted {
         name: Text,
@@ -521,10 +529,46 @@ impl Sprites {
         })
     }
     /// The Sprite and its network rules, as Sprites states them.
-    async fn read(&self, name: &str, c: &Credentials) -> Result<Environment> {
+    async fn fetch(&self, name: &str, c: &Credentials) -> Result<(Sprite, Policy)> {
         let sprite: Sprite = self.api.get(self.sprite_url(name, &[])?, c).await?;
         let policy: Policy = self.api.get(self.sprite_url(name, &["policy", "network"])?, c).await?;
+        Ok((sprite, policy))
+    }
+    async fn read(&self, name: &str, c: &Credentials) -> Result<Environment> {
+        let (sprite, policy) = self.fetch(name, c).await?;
         self.environment(sprite, Some(policy))
+    }
+    /// A launch's steps after its create: the rules, when asked for, then
+    /// the start. Sprites answers 409 to a call on a Sprite that another
+    /// operation is changing (`network_policy_update_in_progress` for its
+    /// rules, seen live on 2026-12-12; "another operation in progress", its
+    /// documentation says): that is another provision of the label, doing
+    /// the same steps, which starts the Sprite. This one then reports it
+    /// starting, and drydockd's wait for it to run is the wait; the module
+    /// does not retry.
+    async fn launch(&self, name: &str, rules: Option<&[Value]>, c: &Credentials) -> Result<Environment> {
+        if let Some(rules) = rules {
+            let url = self.sprite_url(name, &["policy", "network"])?;
+            match self.api.call::<Value>(Method::POST, url, Body::json(&json!({"rules": rules}))?, c).await {
+                Ok(_) => {}
+                Err(ProtocolError::Conflict { .. }) => return self.starting(name, c).await,
+                Err(error) => return Err(error),
+            }
+        }
+        match self.start(name, c).await {
+            Ok(()) => self.read(name, c).await,
+            Err(ProtocolError::Conflict { .. }) => self.starting(name, c).await,
+            Err(error) => Err(error),
+        }
+    }
+    /// The Sprite another provision of its label is launching: starting,
+    /// until it runs.
+    async fn starting(&self, name: &str, c: &Credentials) -> Result<Environment> {
+        let mut row = self.read(name, c).await?;
+        if row.state != Observation::Running {
+            row.state = kit::starting();
+        }
+        Ok(row)
     }
     /// Start a Sprite, to the stream's last line.
     async fn start(&self, name: &str, c: &Credentials) -> Result<()> {
@@ -621,6 +665,8 @@ impl Provider for Sprites {
             // though Sprites' documentation says a Sprite with one cannot
             // suspend. `suspend` checks what Sprites says each time.
             suspend_preserves_memory: Some(true),
+            // A stopped row says what it kept (see [`STATES`]).
+            stop_keeps: vec![Kept::Memory, Kept::Disk],
             bootstrap: BootstrapRoute::Upload,
             // A provision of a label names the Sprite already made for it.
             exclusive_label: true,
@@ -700,19 +746,13 @@ impl Provider for Sprites {
         let response = response.map_err(ProvisionFailure::creating)?;
         if !response.status().is_success() {
             return match self.api.failure(&operation, &response) {
-                ProtocolError::Conflict { .. } => self.existing(&name, rules.is_some(), c).await,
+                ProtocolError::Conflict { .. } => self.existing(&name, rules.as_deref(), c).await,
                 error => Err(ProvisionFailure::creating(error)),
             };
         }
         let left = |error| ProvisionFailure { error, left: Left::Made { provider: self.name.clone(), id: name.clone() } };
         created(&operation, &response)?.map_err(left)?;
-        if let Some(rules) = rules {
-            let url = self.sprite_url(&name, &["policy", "network"]).map_err(left)?;
-            let body = Body::json(&json!({"rules": rules})).map_err(left)?;
-            self.api.call::<Value>(Method::POST, url, body, c).await.map_err(left)?;
-        }
-        self.start(&name, c).await.map_err(left)?;
-        Ok(Provisioned::Created(self.read(&name, c).await.map_err(left)?))
+        Ok(Provisioned::Created(self.launch(&name, rules.as_deref(), c).await.map_err(left)?))
     }
     /// Every Sprite in the organization, every page; Sprites' list takes no
     /// label filter, so drydockd filters by tag. A listed Sprite does not
@@ -824,19 +864,33 @@ impl SuspendResume for Sprites {
 }
 
 impl Sprites {
-    /// The Sprite already named for a label, as Sprites holds it. One with
-    /// rules where none were asked for, or none where rules were, is not the
-    /// one asked for: a provision that failed before its rules went on can
-    /// leave one, and exec would start it with open egress.
-    async fn existing(&self, name: &str, limited: bool, c: &Credentials) -> ProvisionResult {
-        let left = || Left::Made { provider: self.name.clone(), id: name.to_owned() };
-        let row = self.read(name, c).await.map_err(|error| ProvisionFailure { error, left: left() })?;
-        if (row.egress == Enforcement::Enforced) != limited {
-            let held = if limited { "no network rules" } else { "network rules" };
-            let error = ProtocolError::Conflict { reason: format!("Sprite {name} holds this label with {held}, unlike this request") };
-            return Err(ProvisionFailure { error, left: left() });
+    /// The Sprite already named for a label, as Sprites holds it. One that
+    /// has never started (Sprites leaves `last_start` on every start) is
+    /// another provision's launch, in flight or cut short: this provision
+    /// does its remaining steps too, as [`Sprites::launch`] does them, so
+    /// concurrent provisions of a label converge on the one Sprite, and one
+    /// cut short before its rules is never started without them. One with
+    /// rules where none were asked for is not the one asked for, nor is one
+    /// that has started without the rules asked for: exec would start it
+    /// with open egress.
+    async fn existing(&self, name: &str, rules: Option<&[Value]>, c: &Credentials) -> ProvisionResult {
+        let left = |error| ProvisionFailure { error, left: Left::Made { provider: self.name.clone(), id: name.to_owned() } };
+        let (sprite, policy) = self.fetch(name, c).await.map_err(left)?;
+        let held = !policy.rules.is_empty();
+        let unlike = |held: &str| {
+            Err(left(ProtocolError::Conflict { reason: format!("Sprite {name} holds this label with {held}, unlike this request") }))
+        };
+        if held && rules.is_none() {
+            return unlike("network rules");
         }
-        Ok(Provisioned::Existing(row))
+        if sprite.last_start.is_none() {
+            let rules = rules.filter(|_| !held);
+            return Ok(Provisioned::Existing(self.launch(name, rules, c).await.map_err(left)?));
+        }
+        if !held && rules.is_some() {
+            return unlike("no network rules");
+        }
+        Ok(Provisioned::Existing(self.environment(sprite, Some(policy)).map_err(left)?))
     }
     /// One exec to its end, as root: Sprites streams the output as text
     /// lines and ends with the exit, or an error.
@@ -964,13 +1018,18 @@ impl VendorEvents for Sprites {
     async fn event(&self, delivery: VendorDelivery) -> Result<Vec<VendorObservation>> {
         let line: Line = serde_json::from_value(delivery.body).map_err(|_| SPRITES.incomplete("changefeed"))?;
         Ok(match line {
-            Line::Sprite { sprite } => {
+            // The record's time is the change's only when the line says it
+            // changed with it: the live run of 2026-12-12 saw `stopping` and
+            // `warm_stopped` lines whose `updated_at_ms` was still the time
+            // of the record before. A line that does not say states no time.
+            Line::Sprite { sprite, changed } => {
                 let row = self.environment(*sprite, None)?;
+                let timed = changed.iter().any(|field| field == "updated_at_ms" || field == "updated_at");
                 vec![VendorObservation {
                     id: row.id,
                     state: Some(row.state),
                     vendor: row.vendor.ok_or_else(|| SPRITES.bad_response())?,
-                    timestamp: row.timestamp,
+                    timestamp: row.timestamp.filter(|_| timed),
                 }]
             }
             // A deletion states no time; Sprites says nothing of who deleted it.
