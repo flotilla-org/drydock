@@ -63,12 +63,12 @@ const OWNER: &str = OWNER_TAG;
 /// [`cause`]); `paused` is a Fly operator's pause, as Sprites says.
 const STATES: StateTable = &[
     ("running", Observation::Running),
-    ("warm", Observation::Stopped { cause: None }),
-    ("warm_stopped", Observation::Stopped { cause: None }),
-    ("cold", Observation::Stopped { cause: None }),
-    ("stopped", Observation::Stopped { cause: None }),
-    ("suspended", Observation::Stopped { cause: None }),
-    ("paused", Observation::Stopped { cause: Some(StopCause::PausedByProvider) }),
+    ("warm", Observation::Stopped { cause: None, kept: None }),
+    ("warm_stopped", Observation::Stopped { cause: None, kept: None }),
+    ("cold", Observation::Stopped { cause: None, kept: None }),
+    ("stopped", Observation::Stopped { cause: None, kept: None }),
+    ("suspended", Observation::Stopped { cause: None, kept: None }),
+    ("paused", Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: None }),
     ("booting", kit::starting()),
     ("resuming", kit::starting()),
     ("repairing", kit::starting()),
@@ -557,7 +557,7 @@ fn lines(operation: &str, body: &[u8]) -> Result<Vec<Line>> {
 /// Who stopped a Sprite, where Sprites states it: `stop_reason` names a spend
 /// limit. The trial saw every stop and restart cause null: null is no cause.
 fn cause(state: &mut Observation, stop_reason: Option<&Reason>) {
-    if let Observation::Stopped { cause: cause @ None } = state
+    if let Observation::Stopped { cause: cause @ None, .. } = state
         && stop_reason.and_then(|r| r.reason.as_deref()) == Some("spend_limit")
     {
         *cause = Some(StopCause::PausedByProvider);

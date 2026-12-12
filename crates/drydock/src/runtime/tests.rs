@@ -1196,7 +1196,7 @@ mod feed {
         async fn event(&self, delivery: VendorDelivery) -> Result<Vec<VendorObservation>> {
             let id = delivery.body["id"].as_str().unwrap().to_owned();
             let word = delivery.body["state"].as_str().unwrap().to_owned();
-            let state = if word == "running" { Observation::Running } else { Observation::Stopped { cause: None } };
+            let state = if word == "running" { Observation::Running } else { Observation::Stopped { cause: None, kept: None } };
             Ok(vec![VendorObservation {
                 id,
                 state: Some(state),
@@ -1298,7 +1298,7 @@ mod feed {
                 kinds.push(event.event);
             }
         }
-        assert_eq!(kinds, [EventKind::Created, EventKind::Running { granted_size: None }, EventKind::Stopped { cause: None }]);
+        assert_eq!(kinds, [EventKind::Created, EventKind::Running { granted_size: None }, EventKind::Stopped { cause: None, kept: None }]);
     }
 
     // A list that fails after the feed opened leaves a gap the feed cannot
