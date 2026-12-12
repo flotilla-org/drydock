@@ -7,7 +7,9 @@ use drydock::{
     daemon::{Daemon, HostOption, ProviderApi},
 };
 use drydock_protocol::*;
-use std::{os::unix::fs::PermissionsExt, time::Duration};
+use std::time::Duration;
+#[path = "../../drydock-host/tests/support/local.rs"]
+mod local;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn config_text(socket_credential: &std::path::Path) -> String {
@@ -32,12 +34,22 @@ settings = {{}}
         "a".repeat(64)
     )
 }
+/// `dir` made private, as Unix socket servers require of their directory.
+fn private(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
 async fn reference(dir: &std::path::Path) -> (std::path::PathBuf, tokio::task::JoinHandle<()>) {
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let path = dir.join("reference.sock");
+    private(dir);
+    let path = local::endpoint(dir, "reference");
     let socket = path.clone();
     let task = tokio::spawn(async move {
-        drydock_host::Host::new(drydock_host::reference::registry()).serve_unix(socket, std::future::pending()).await.unwrap();
+        local::serve_host(drydock_host::Host::new(drydock_host::reference::registry()), socket, std::future::pending()).await.unwrap();
     });
     for _ in 0..200 {
         if Client::local(&path).unwrap().hello().await.is_ok() {
@@ -47,10 +59,13 @@ async fn reference(dir: &std::path::Path) -> (std::path::PathBuf, tokio::task::J
     }
     panic!("reference did not start");
 }
+// The daemon a `sh` shim started, ended by SIGTERM: Unix's harness.
+#[cfg(unix)]
 struct KillDaemon {
     socket: std::path::PathBuf,
     pid: u32,
 }
+#[cfg(unix)]
 impl Drop for KillDaemon {
     fn drop(&mut self) {
         unsafe {
@@ -74,6 +89,7 @@ async fn cli(config: &std::path::Path, socket: &std::path::Path, shim: &std::pat
         .await
         .unwrap()
 }
+#[cfg(unix)]
 async fn cli_xdg(xdg: &std::path::Path, shim: &std::path::Path, args: &[&str]) -> std::process::Output {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_drydock"))
         .env("XDG_CONFIG_HOME", xdg)
@@ -86,12 +102,15 @@ async fn cli_xdg(xdg: &std::path::Path, shim: &std::path::Path, args: &[&str]) -
         .await
         .unwrap()
 }
+#[cfg(unix)]
 fn json(output: std::process::Output) -> serde_json::Value {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     serde_json::from_slice(&output.stdout).unwrap()
 }
 // Contract: provider-only TOML, client starts a missing daemon once, concurrent
 // clients reuse it, and the real host continues polling after the CLI exits.
+// The daemon starts through a `sh` shim that records its PID, so Unix only.
+#[cfg(unix)]
 #[tokio::test]
 async fn cli_starts_reuses_and_observes_between_calls() {
     let dir = tempfile::tempdir().unwrap();
@@ -118,7 +137,7 @@ async fn cli_starts_reuses_and_observes_between_calls() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&shim, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let (a, b) = tokio::join!(cli_xdg(&xdg, &shim, &["providers"]), cli(&config, &socket, &shim, &["list", "demo"]));
     let providers = json(a);
     assert_eq!(providers[0]["provider"], "demo");
@@ -266,7 +285,7 @@ async fn daemon_routes_provider_api_and_streams() {
     assert!(matches!(daemon.providers()[2].readiness, Readiness::Ready));
     let missing = daemon.providers().into_iter().find(|p| p.provider == "missing").unwrap();
     assert!(matches!(missing.readiness, Readiness::MissingTool { .. }));
-    let path = run.join("api.sock");
+    let path = drydock::local::api_endpoint(&run.join("api.sock"));
     let api = daemon.clone();
     let bind = path.clone();
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -434,12 +453,13 @@ settings={{fault={{kind="internal",reason="HTTP 400 vendor validation",provider_
     )
     .await
     .unwrap();
+    // The CLI is given drydockd's socket; on Windows it reaches the pipe named for it.
     let socket = run.join("api.sock");
-    let path = socket.clone();
+    let path = drydock::local::api_endpoint(&socket);
+    let client = Client::local(&path).unwrap();
     let server = tokio::spawn(async move {
         daemon.serve(&path, std::future::pending()).await.unwrap();
     });
-    let client = Client::local(&socket).unwrap();
     for _ in 0..200 {
         if client.hello().await.is_ok() {
             break;
@@ -601,7 +621,7 @@ async fn advertised_host(
         extract::Request,
         middleware::{self, Next},
     };
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    private(dir);
     let host = drydock_host::Host::new(drydock_host::reference::registry());
     let state = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current = state.clone();
@@ -642,10 +662,10 @@ async fn advertised_host(
             axum::response::Response::from_parts(parts, Body::from(serde_json::to_vec(&hello).unwrap()))
         }
     }));
-    let socket = dir.join(format!("{version}.sock"));
-    let server = rigging_http_serve::UnixServer::bind(&socket, 0o600).await.unwrap();
+    let socket = local::endpoint(dir, version);
+    let server = local::bind(router, &socket, std::future::pending()).await.unwrap();
     let task = tokio::spawn(async move {
-        server.serve(router, rigging_http_serve::Caller::<()>::Unix, std::future::pending()).await.unwrap();
+        server.await.unwrap();
     });
     (socket, task, state)
 }
@@ -699,7 +719,7 @@ async fn typed_discovery_parity_and_recovery() {
     let daemon = Daemon::start(config, &run, run.join("keys"), options).await.unwrap();
     let embedded: Arc<dyn ProviderApi> = daemon.clone();
     let expected = discovery_contract(embedded.clone(), false).await;
-    let socket = run.join("api.sock");
+    let socket = drydock::local::api_endpoint(&run.join("api.sock"));
     assert!(!socket.exists());
     let d = daemon.clone();
     let bind = socket.clone();

@@ -1,3 +1,5 @@
+#[path = "../../drydock-host/tests/support/local.rs"]
+mod local;
 #[path = "../../drydock-host/tests/support/provider.rs"]
 mod provider;
 #[path = "../../drydock-host/tests/support/public_server.rs"]
@@ -9,7 +11,7 @@ use futures::{StreamExt, stream::BoxStream};
 use provider::{Control, ControlledModule};
 use reqwest::{Client, Method, Response};
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, time::Duration};
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 struct Harness {
@@ -24,19 +26,23 @@ impl Harness {
         Self::with_host(Host::new(reference::registry())).await
     }
     async fn with_host(host: Host) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let path = dir.path().join("host.sock");
+        let dir = local::private_dir();
+        let path = local::endpoint(dir.path(), "host");
         let (stop, rx) = tokio::sync::oneshot::channel();
         let socket = path.clone();
         let task = tokio::spawn(async move {
-            public_server::serve_unix(host, socket, async {
+            public_server::serve_local(host, socket, async {
                 let _ = rx.await;
             })
             .await
             .unwrap();
         });
-        let client = rigging_tls::client_builder().unix_socket(path.clone()).timeout(Duration::from_secs(30)).build().unwrap();
+        let builder = rigging_tls::client_builder();
+        #[cfg(unix)]
+        let builder = builder.unix_socket(path.clone());
+        #[cfg(windows)]
+        let builder = builder.windows_named_pipe(path.as_os_str().to_owned());
+        let client = builder.timeout(Duration::from_secs(30)).build().unwrap();
         wait_hello(&client).await;
         Self { _dir: dir, path, client, task, stop: Some(stop) }
     }
@@ -256,10 +262,12 @@ async fn relay_and_exec_round_trip() {
 }
 
 // Loopback hosts create a private token file, require bearer auth, and reject wrong tokens.
+// drydock-host serves TCP on Unix only; on Windows it serves its named pipe.
+#[cfg(unix)]
 #[tokio::test]
 async fn tcp_bearer_auth() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let dir = local::private_dir();
     let token = dir.path().join("token");
     let server = rigging_http_serve::TcpServer::bind("127.0.0.1:0".parse().unwrap(), &token).await.unwrap();
     let addr = server.local_addr().unwrap();
@@ -526,6 +534,8 @@ async fn a_stopped_environment_is_not_taken_up() {
 
 // Loopback enforcement belongs to Rigging, so the host must propagate its refusal
 // without creating a token file or introducing its own parallel bind/auth policy.
+// drydock-host serves TCP on Unix only.
+#[cfg(unix)]
 #[tokio::test]
 async fn tcp_refuses_nonloopback_bind() {
     let dir = tempfile::tempdir().unwrap();

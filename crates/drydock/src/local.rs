@@ -223,11 +223,15 @@ mod tests {
         let _log = rotate_log(&path).unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("drydock.log.1")).unwrap(), "second run");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
-        let target = dir.path().join("target");
-        std::fs::write(&target, "preserve").unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::os::unix::fs::symlink(&target, &path).unwrap();
-        assert!(rotate_log(&path).is_err());
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "preserve");
+        // A symlinked log is refused. Making one takes a privilege on Windows.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target");
+            std::fs::write(&target, "preserve").unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(rotate_log(&path).is_err());
+            assert_eq!(std::fs::read_to_string(target).unwrap(), "preserve");
+        }
     }
 }

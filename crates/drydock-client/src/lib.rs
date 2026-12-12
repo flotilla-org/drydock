@@ -571,14 +571,34 @@ mod tests {
     async fn errors_keep_their_causes() {
         use api::ProviderApi;
         let dir = tempfile::tempdir().unwrap();
-        let missing = Client::local(dir.path().join("missing.sock")).unwrap().hello().await.unwrap_err();
-        assert!(matches!(&missing, Error::Transport(cause) if cause.contains("No such file or directory")), "{missing}");
-        let path = dir.path().join("silent.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let _held = tokio::spawn(async move {
-            let _connection = listener.accept().await;
-            std::future::pending::<()>().await
-        });
+        // ENOENT on Unix, ERROR_FILE_NOT_FOUND for a pipe on Windows: both 2.
+        let missing = if cfg!(unix) {
+            dir.path().join("missing.sock")
+        } else {
+            format!(r"\\.\pipe\drydock-client-missing-{}", std::process::id()).into()
+        };
+        let missing = Client::local(missing).unwrap().hello().await.unwrap_err();
+        assert!(matches!(&missing, Error::Transport(cause) if cause.contains("os error 2")), "{missing}");
+        #[cfg(unix)]
+        let (path, _held) = {
+            let path = dir.path().join("silent.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let held = tokio::spawn(async move {
+                let _connection = listener.accept().await;
+                std::future::pending::<()>().await
+            });
+            (path, held)
+        };
+        #[cfg(windows)]
+        let (path, _held) = {
+            let path = std::path::PathBuf::from(format!(r"\\.\pipe\drydock-client-silent-{}", std::process::id()));
+            let server = tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(&path).unwrap();
+            let held = tokio::spawn(async move {
+                let _connection = server.connect().await;
+                std::future::pending::<()>().await
+            });
+            (path, held)
+        };
         let silent = Client::local(&path).unwrap().with_request_timeout(Duration::from_millis(50)).hello().await.unwrap_err();
         assert!(matches!(silent, Error::Timeout(_)), "{silent}");
     }

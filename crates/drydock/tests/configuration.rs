@@ -8,15 +8,21 @@ use drydock::{
     daemon::{Daemon, HostOption, ProviderApi},
 };
 use drydock_protocol::*;
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
+#[path = "../../drydock-host/tests/support/local.rs"]
+mod local;
 
-/// A reference host serving at `dir/reference.sock`.
+/// A reference host serving at the endpoint `reference` in `dir`.
 async fn reference(dir: &Path) -> (std::path::PathBuf, tokio::task::JoinHandle<()>) {
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let path = dir.join("reference.sock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = local::endpoint(dir, "reference");
     let socket = path.clone();
     let task = tokio::spawn(async move {
-        drydock_host::Host::new(drydock_host::reference::registry()).serve_unix(socket, std::future::pending()).await.unwrap();
+        local::serve_host(drydock_host::Host::new(drydock_host::reference::registry()), socket, std::future::pending()).await.unwrap();
     });
     for _ in 0..200 {
         if Client::local(&path).unwrap().hello().await.is_ok() {

@@ -1,3 +1,5 @@
+#[path = "support/local.rs"]
+mod local;
 use drydock::api::ProviderApi;
 use drydock::{
     HostConnection, HostSpec, Supervisor, ToolDetector,
@@ -119,6 +121,8 @@ async fn missing_runtime_is_not_ready() {
 
 // Killing the real Rust host forces the supervisor to restart it. Observation
 // retains its old cursor and receives the marked gap snapshot after restart.
+// The harness is Unix's: a `sh` wrapper records the PID, and SIGKILL kills it.
+#[cfg(unix)]
 #[tokio::test]
 async fn restart_resumes_observe_as_gap() {
     let dir = tempfile::tempdir().unwrap();
@@ -330,13 +334,13 @@ async fn credential_rotation_preserves_live_state() {
 // handle must not terminate or replace its server, which still serves its providers.
 #[tokio::test]
 async fn external_host_is_not_supervised() {
-    let dir = tempfile::tempdir().unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = dir.path().join("external.sock");
+    let dir = local::private_dir();
+    let socket = local::endpoint(dir.path(), "external");
     let server_socket = socket.clone();
     let server = tokio::spawn(async move {
-        drydock_host::Host::new(drydock_host::reference::registry()).serve_unix(server_socket, std::future::pending()).await.unwrap()
+        local::serve_host(drydock_host::Host::new(drydock_host::reference::registry()), server_socket, std::future::pending())
+            .await
+            .unwrap()
     });
     let mut spec = spec();
     spec.connection = HostConnection::ExternalUnix { path: socket.clone() };
@@ -358,7 +362,6 @@ async fn supervisor_version_mismatch_does_not_send_configuration() {
         Json, Router,
         routing::{get, put},
     };
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let calls = Arc::new(AtomicUsize::new(0));
     let called = calls.clone();
@@ -383,7 +386,12 @@ async fn supervisor_version_mismatch_does_not_send_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let token_file = dir.path().join("token");
     std::fs::write(&token_file, "bearer").unwrap();
-    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Unix refuses a token file others may read; Windows keeps it in a private profile.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let mut spec = spec();
     spec.connection = HostConnection::External { url: format!("http://{address}"), token_file };
     let mut host = supervisor(dir.path()).start(spec).await.unwrap();
@@ -455,6 +463,8 @@ async fn observer_failed_connect_is_paced() {
 
 // External bearer inputs are validated on the opened descriptor: owner-readable
 // modes work; symlinks, public modes, special files and malformed values fail.
+// Modes, symlinks and FIFOs are Unix's: Windows applies none of these checks.
+#[cfg(unix)]
 #[tokio::test]
 async fn external_token_file_validation() {
     use std::os::unix::fs::{PermissionsExt, symlink};

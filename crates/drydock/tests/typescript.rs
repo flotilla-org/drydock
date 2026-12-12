@@ -1,5 +1,7 @@
 //! Optional-language integration enabled explicitly by the TypeScript CI command.
 //! Public conformance runs at Daemon; the child implements only the provider trait.
+//! The TypeScript host serves only `--unix`, so this runs on Unix hosts only.
+#![cfg(unix)]
 use drydock::{
     HostConnection,
     api::ProviderApi,

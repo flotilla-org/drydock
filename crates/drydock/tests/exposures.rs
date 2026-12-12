@@ -1,6 +1,9 @@
 //! Exposures through the HTTP API, against the reference module. The vessel
 //! is the test host: the stand-in gateway serves a real agent here and stands
 //! in only for the SSH process boundary, so guest paths are this host's paths.
+//! Exposures travel by SSH reach and Unix sockets, which Windows refuses: these
+//! tests run on Unix only.
+#![cfg(unix)]
 use drydock::{
     HostConnection,
     agent::stand_in::Gateway,
