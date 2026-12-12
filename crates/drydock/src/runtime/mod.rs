@@ -231,6 +231,11 @@ impl Runtime {
                     "provider {name}: a feed way in needs the feed and events ports, and the feed port a feed way in"
                 )));
             }
+            if fed == Some(Some(0)) {
+                return Err(refused(format!(
+                    "provider {name}: a feed's heartbeat must be longer than zero; a feed without one names none"
+                )));
+            }
             let interval = observer::listing_interval(&ways_in, p.events.as_ref(), relay.is_some() || fed.is_some())?;
             let poll_interval = observer::poll_interval(interval, &rate_limits)?;
             additions.insert(

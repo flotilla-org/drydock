@@ -237,7 +237,12 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
             held.updated_at_ms = now;
             let rules = held.rules.len();
             v.log.push(format!("start {name} rules={rules}"));
-            ndjson(vec![json!({"type": "sprite_status", "accepted": "start", "status": "booting"}), line])
+            // A status line may follow the one that settles it.
+            ndjson(vec![
+                json!({"type": "sprite_status", "accepted": "start", "status": "booting"}),
+                line,
+                json!({"type": "sprite_status", "status": "running"}),
+            ])
         }
         ("POST", ["v1", "sprites", name, "suspend"]) => {
             let fallback = v.suspend_falls_back.clone();
@@ -254,7 +259,12 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
                 (status, _) => json!({"type": "sprite_stopped", "status": status, "reason": "not_running"}),
             };
             v.log.push(format!("suspend {name}"));
-            ndjson(vec![json!({"type": "sprite_status", "accepted": "suspend", "status": "suspending"}), line])
+            let status = line["status"].clone();
+            ndjson(vec![
+                json!({"type": "sprite_status", "accepted": "suspend", "status": "suspending"}),
+                line,
+                json!({"type": "sprite_status", "status": status}),
+            ])
         }
         ("POST", ["v1", "sprites", name, "exec"]) => {
             let Some(body) = json_body() else { return refusal(StatusCode::BAD_REQUEST, "invalid_request", "a JSON body") };
@@ -472,11 +482,13 @@ async fn sprites_are_found_by_name_only() {
 }
 
 // List ignores a label filter, so the module lists the organization, every
-// page, and tags only its own Sprites, for drydockd to filter.
+// page, and tags only its own Sprites, for drydockd to filter. Its own are
+// read with their rules.
 #[tokio::test]
 async fn list_reads_every_page_and_tags_only_the_instances_sprites() {
     let h = sprites("shared_account").await;
-    for label in ["a", "b", "c"] {
+    h.provision("a", deny(&["pypi.org"])).await;
+    for label in ["b", "c"] {
         h.provision(label, EgressRequest::Open).await;
     }
     h.vendor.lock().unwrap().sprites.insert(
@@ -501,7 +513,11 @@ async fn list_reads_every_page_and_tags_only_the_instances_sprites() {
         let tags = tags(row).unwrap();
         assert_eq!(tags[OWNER_TAG], "fly");
         assert_eq!(Some(&tags["flotilla.label"]), row.label.as_ref());
+        // A listed Sprite states no rules, so they are read: list and
+        // inspect report the same egress.
+        assert_eq!(row, &h.provider.inspect(&row.id, &key()).await.unwrap());
     }
+    assert_eq!(rows.iter().filter(|r| r.egress == Enforcement::Enforced).count(), 1);
 }
 
 // On an owned account nothing is tagged, though the label is still read.

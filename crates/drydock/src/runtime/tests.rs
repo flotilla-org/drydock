@@ -1093,6 +1093,7 @@ mod feed {
         inner: Arc<dyn Provider>,
         heartbeat_ms: Option<u64>,
         port: bool,
+        failing_lists: Arc<std::sync::atomic::AtomicU32>,
         calls: mpsc::UnboundedSender<&'static str>,
         streams: mpsc::UnboundedSender<tokio::io::DuplexStream>,
     }
@@ -1126,6 +1127,13 @@ mod feed {
         }
         async fn list(&self, c: &Credentials) -> Result<Vec<Environment>> {
             let _ = self.calls.send("list");
+            let failing = self
+                .failing_lists
+                .try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            if failing {
+                return Err(ProtocolError::unavailable("list failed", None));
+            }
             self.inner.list(c).await
         }
         async fn inspect(&self, id: &str, c: &Credentials) -> Result<Environment> {
@@ -1167,6 +1175,7 @@ mod feed {
     struct FedModule {
         heartbeat_ms: Option<u64>,
         port: bool,
+        failing_lists: Arc<std::sync::atomic::AtomicU32>,
         calls: mpsc::UnboundedSender<&'static str>,
         streams: mpsc::UnboundedSender<tokio::io::DuplexStream>,
     }
@@ -1180,6 +1189,7 @@ mod feed {
                 inner: reference::ReferenceModule.configure(name, config, http).await?,
                 heartbeat_ms: self.heartbeat_ms,
                 port: self.port,
+                failing_lists: self.failing_lists.clone(),
                 calls: self.calls.clone(),
                 streams: self.streams.clone(),
             }))
@@ -1191,9 +1201,13 @@ mod feed {
         streams: mpsc::UnboundedReceiver<tokio::io::DuplexStream>,
     }
     async fn fed(heartbeat_ms: Option<u64>, port: bool) -> (Runtime, Result<()>, Harness) {
+        fed_failing(heartbeat_ms, port, 0).await
+    }
+    async fn fed_failing(heartbeat_ms: Option<u64>, port: bool, failing_lists: u32) -> (Runtime, Result<()>, Harness) {
         let (calls, calls_rx) = mpsc::unbounded_channel();
         let (streams, streams_rx) = mpsc::unbounded_channel();
-        let module = FedModule { heartbeat_ms, port, calls, streams };
+        let failing_lists = Arc::new(std::sync::atomic::AtomicU32::new(failing_lists));
+        let module = FedModule { heartbeat_ms, port, failing_lists, calls, streams };
         let host = Runtime::new(Registry::from([("fed".into(), Arc::new(module) as Arc<dyn module::Module>)]));
         let request = serde_json::json!({"providers": {"a": {"module": "fed", "settings": {}, "ownership": "owned_account"}}});
         let configured = host.configure(ConfigUpdate::Replace(serde_json::from_value(request).unwrap())).await;
@@ -1252,6 +1266,33 @@ mod feed {
             }
         }
         assert_eq!(kinds, [EventKind::Created, EventKind::Running { granted_size: None }, EventKind::Stopped { cause: None }]);
+    }
+
+    // A list that fails after the feed opened leaves a gap the feed cannot
+    // fill, so the feed is opened again, and listed after, a second later
+    // and then twice as long each time, until a list succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_list_opens_the_feed_again_with_growing_pauses() {
+        let (_, configured, mut h) = fed_failing(None, true, 2).await;
+        configured.unwrap();
+        h.host.credential("a", Secret::new("token")).await.unwrap();
+        let mut opened = vec![];
+        for _ in 0..3 {
+            assert_eq!(h.next().await, "open");
+            opened.push(tokio::time::Instant::now());
+            assert_eq!(h.next().await, "list");
+        }
+        let pauses: Vec<_> = opened.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(pauses, [1, 2]);
+        let quiet = tokio::time::timeout(std::time::Duration::from_secs(60), h.next()).await;
+        assert!(quiet.is_err(), "the feed stays open once a list succeeds: {quiet:?}");
+    }
+
+    // A feed's heartbeat is longer than zero, or not named.
+    #[tokio::test]
+    async fn a_feed_heartbeat_of_zero_is_refused() {
+        let (_, configured, _h) = fed(Some(0), true).await;
+        assert!(matches!(configured, Err(ProtocolError::Refused { .. })));
     }
 
     // A feed way in needs the feed port.

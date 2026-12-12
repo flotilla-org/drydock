@@ -28,6 +28,7 @@ use crate::{
 use async_trait::async_trait;
 use drydock_protocol::*;
 use drydock_transport::websocket::{DialError, TlsDialer, WebSocketDialer, tungstenite::http::HeaderMap};
+use futures::{StreamExt, TryStreamExt};
 use reqwest::{
     Method,
     header::{HeaderName, HeaderValue},
@@ -42,6 +43,8 @@ const AGENT: &str = "/opt/drydock/drydock-agent";
 const BETA: &str = "sprites-api-beta";
 /// A list page: Sprites takes at most 500.
 const PAGE: usize = 500;
+/// How many Sprites' network rules a list reads at once.
+const POLICY_READS: usize = 8;
 /// Sprites writes a heartbeat to a changefeed every 15 seconds.
 const HEARTBEAT_MS: u64 = 15_000;
 /// Sprites ends a changefeed after an hour at most.
@@ -449,9 +452,10 @@ impl Sprites {
     /// Start a Sprite, to the stream's last line.
     async fn start(&self, name: &str, c: &Credentials) -> Result<()> {
         let lines = self.stream(Method::POST, self.sprite_url(name, &["start"])?, Body::None, c, self.settings.lifecycle_seconds).await?;
-        match lines.last() {
-            Some(Line::SpriteResumed {} | Line::Vm {}) => Ok(()),
-            _ => Err(SPRITES.incomplete("start")),
+        // The line saying it runs; Sprites may send status lines after it.
+        match lines.iter().rev().find(|l| matches!(l, Line::SpriteResumed {} | Line::Vm {})) {
+            Some(_) => Ok(()),
+            None => Err(SPRITES.incomplete("start")),
         }
     }
 }
@@ -607,13 +611,30 @@ impl Provider for Sprites {
         Ok(Provisioned::Created(self.read(&name, c).await.map_err(left)?))
     }
     /// Every Sprite in the organization, every page; Sprites' list takes no
-    /// label filter, so drydockd filters by tag.
+    /// label filter, so drydockd filters by tag. A listed Sprite does not
+    /// state its network rules, so each of the instance's own is read with
+    /// them, as inspect reads it: a row's egress is then the same whichever
+    /// call reported it. Another instance's Sprites (on a shared account)
+    /// are dropped by drydockd, so their rules are not read.
     async fn list(&self, c: &Credentials) -> Result<Vec<Environment>> {
         let mut url = self.api.url(&["sprites"])?;
         url.query_pairs_mut().append_pair("max_results", &PAGE.to_string());
         let paging = Paging { rows: Some("sprites"), cursor: "continuation_token", next: Next::Body(&["next_continuation_token"]) };
         let sprites: Vec<Sprite> = self.api.paged(url, &paging, c).await?;
-        sprites.into_iter().map(|s| self.environment(s, None)).collect()
+        let owner = self.owner_label();
+        let rows = futures::stream::iter(sprites).map(|sprite| async {
+            if owner.as_ref().is_some_and(|owner| !sprite.labels.contains(owner)) {
+                return self.environment(sprite, None).map(Some);
+            }
+            match self.api.get::<Policy>(self.sprite_url(&sprite.name, &["policy", "network"])?, c).await {
+                Ok(policy) => self.environment(sprite, Some(policy)).map(Some),
+                // Deleted since it was listed: it is gone, as the next list says.
+                Err(ProtocolError::NotFound { .. }) => Ok(None),
+                Err(error) => Err(error),
+            }
+        });
+        let rows: Vec<Option<Environment>> = rows.buffered(POLICY_READS).try_collect().await?;
+        Ok(rows.into_iter().flatten().collect())
     }
     async fn inspect(&self, id: &str, c: &Credentials) -> Result<Environment> {
         self.read(id, c).await
@@ -655,7 +676,11 @@ const FRAMING: BinaryFraming = BinaryFraming {
     stdin: |bytes| if bytes.is_empty() { vec![4] } else { [&[0][..], bytes].concat() },
     output: |frame| match frame.split_first() {
         Some((1, bytes)) => Some(Frame::Stdout(bytes.to_vec())),
-        Some((2, _)) => Some(Frame::Other),
+        Some((2, bytes)) => {
+            // The bridge's stderr carries none of the stream, but says why it failed.
+            tracing::debug!(stderr = %String::from_utf8_lossy(bytes), "Sprites relay");
+            Some(Frame::Other)
+        }
         Some((3, _)) => Some(Frame::End),
         _ => None,
     },
@@ -670,7 +695,8 @@ impl SuspendResume for Sprites {
     /// Sprites' words.
     async fn suspend(&self, id: &str, c: &Credentials) -> Result<ResumeToken> {
         let lines = self.stream(Method::POST, self.sprite_url(id, &["suspend"])?, Body::None, c, self.settings.lifecycle_seconds).await?;
-        match lines.last() {
+        // The line saying how it stopped; Sprites may send status lines after it.
+        match lines.iter().rev().find(|l| matches!(l, Line::SpriteStopped { .. })) {
             Some(Line::SpriteStopped { status: Some(status), .. }) if status == "suspended" => Ok(ResumeToken { token: Secret::new(id) }),
             Some(Line::SpriteStopped { status, reason }) => Err(ProtocolError::Refused {
                 reason: format!(
