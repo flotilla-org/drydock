@@ -654,7 +654,7 @@ async fn the_relay_is_the_agents_bridge_on_the_exec_websocket() {
 // The changefeed is opened narrowed to the instance's label, which Sprites
 // honours there. A Sprite's record is its state at its update time; a
 // deletion is gone with no cause; heartbeats and the feed's own status say
-// nothing.
+// nothing; an error line is unavailable.
 #[tokio::test]
 async fn the_changefeed_is_read_line_by_line() {
     let h = sprites("shared_account").await;
@@ -680,6 +680,14 @@ async fn the_changefeed_is_read_line_by_line() {
     assert_eq!(observations[0].timestamp, chrono::DateTime::from_timestamp_millis(held.updated_at_ms).map(Into::into));
     assert_eq!(observations[0].vendor.tags.as_ref().unwrap()[OWNER_TAG], "fly");
     assert_eq!((observations[1].id.as_str(), &observations[1].state), ("gone", &Some(Observation::Gone { cause: None })));
+    // The feed's own failure is the delivery's: drydockd opens it again.
+    let failed = VendorDelivery {
+        event: "feed".into(),
+        delivery_id: "1.2".into(),
+        received_at: chrono::Utc::now().into(),
+        body: json!({"type": "error", "error": {"code": "control_plane_unavailable", "message": "try again"}}),
+    };
+    assert!(matches!(ports.events.unwrap().event(failed).await, Err(ProtocolError::Unavailable { .. })));
 }
 
 // What Sprites cannot express is refused before any call, in its terms: an
