@@ -1101,3 +1101,155 @@ mod feed {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(h: &str) -> HostAddress {
+        HostAddress::try_from(h.to_owned()).unwrap()
+    }
+    fn deny(direct: Vec<Destination>) -> EgressRequest {
+        EgressRequest::DenyAll { direct }
+    }
+    fn refusal<T: std::fmt::Debug>(result: Result<T>) -> bool {
+        matches!(result, Err(ProtocolError::Refused { .. }))
+    }
+
+    // A Sprite's name is the label's letters and digits, lowercase, then a
+    // digest of instance and label: within Sprites' 64 bytes, never `--`,
+    // and two instances' Sprites for one label never meet.
+    #[test]
+    fn a_sprite_name_is_the_label_readable_then_a_digest() {
+        let name = sprite_name("fly", "Crew/Vessel  1");
+        assert!(name.starts_with("crew-vessel-1-"), "{name}");
+        assert_ne!(name, sprite_name("other", "Crew/Vessel  1"));
+        assert!(sprite_name("fly", "ü/!").starts_with("dd-"));
+        for name in [name, sprite_name("fly", &"a-".repeat(100))] {
+            assert!(name.len() <= 64 && !name.contains("--"), "{name}");
+        }
+    }
+
+    // A label is arbitrary text, kept within the characters Sprites' labels
+    // take and read back as it was.
+    #[test]
+    fn a_label_is_encoded_and_decodes_verbatim() {
+        let value = "Crew/vessel 1 ü_x:y";
+        let label = label(LABEL_TAG, value).unwrap();
+        assert_eq!(label, "flotilla.label:Crew_2fvessel_201_20_c3_bc_5fx_3ay");
+        assert_eq!(decode(label.strip_prefix("flotilla.label:").unwrap()).as_deref(), Some(value));
+    }
+
+    // Text the encoder would not have made is not a label this module wrote.
+    #[test]
+    fn an_encoding_the_module_would_not_make_does_not_decode() {
+        for encoded in ["a_41", "a_zz", "a_c3", "a_", "", "A_2F"] {
+            assert_eq!(decode(encoded), None, "{encoded}");
+        }
+    }
+
+    // A label that does not fit Sprites' 128 bytes is refused, not cut.
+    #[test]
+    fn a_label_past_sprites_length_is_refused() {
+        // `flotilla.label:` and 113 bytes is 128; one more is past it.
+        assert!(label(LABEL_TAG, &"x".repeat(113)).is_ok());
+        assert!(refusal(label(LABEL_TAG, &"x".repeat(114))));
+    }
+
+    // A size is Sprites' config in whole vCPUs and GiB; what Sprites cannot
+    // grant is refused.
+    #[test]
+    fn a_size_is_sprites_config_within_its_limits() {
+        let size = Size { cpus: 2.0, memory_bytes: 4 * GIB, disk_bytes: Some(20 * GIB) };
+        assert_eq!(limits(&size).unwrap(), json!({"max_cpus": 2, "max_ram_gb": 4.0, "max_disk_gb": 20.0}));
+        let no_disk = Size { disk_bytes: None, ..size.clone() };
+        assert_eq!(limits(&no_disk).unwrap(), json!({"max_cpus": 2, "max_ram_gb": 4.0}));
+        for bad in [
+            Size { cpus: 17.0, ..size.clone() },
+            Size { cpus: 1.5, ..size.clone() },
+            Size { memory_bytes: 33 * GIB, ..size.clone() },
+            Size { disk_bytes: Some(1025 * GIB), ..size.clone() },
+            Size { disk_bytes: Some(0), ..size.clone() },
+        ] {
+            assert!(refusal(limits(&bad)), "{bad:?}");
+        }
+    }
+
+    // Open egress is no rules; deny-all is a rule allowing nothing; a host
+    // is a domain rule and a host with a port an address rule.
+    #[test]
+    fn egress_is_sprites_network_rules() {
+        assert_eq!(rules(&EgressRequest::Open).unwrap(), None);
+        assert_eq!(rules(&deny(vec![])).unwrap(), Some(vec![json!({"domain": "*", "action": "deny"})]));
+        let allowed = deny(vec![
+            Destination::Host { host: host("example.com") },
+            Destination::HostPort { host: host("1.1.1.1"), port: Port::new(443).unwrap() },
+        ]);
+        assert_eq!(
+            rules(&allowed).unwrap(),
+            Some(vec![json!({"domain": "example.com", "action": "allow"}), json!({"address": "1.1.1.1", "protocol": "tcp", "port": 443})])
+        );
+    }
+
+    // What Sprites' rules cannot express is refused: an address range, port
+    // 53 (Sprites answers DNS itself) and IPv6.
+    #[test]
+    fn egress_sprites_cannot_express_is_refused() {
+        for destination in [
+            Destination::Cidr { cidr: Cidr::try_from("10.0.0.0/8".to_owned()).unwrap() },
+            Destination::HostPort { host: host("1.1.1.1"), port: Port::new(53).unwrap() },
+            Destination::HostPort { host: host("2001:db8::1"), port: Port::new(443).unwrap() },
+        ] {
+            assert!(refusal(rules(&deny(vec![destination.clone()]))), "{destination:?}");
+        }
+    }
+
+    // Both of Sprites' vocabularies map, each stop saying what its status
+    // keeps; a status the table lacks is unknown, and a spend limit is a
+    // stop by the provider.
+    #[test]
+    fn statuses_map_to_observations() {
+        let stopped = |kept| Observation::Stopped { cause: None, kept: Some(kept) };
+        for (status, expected) in [
+            ("running", Observation::Running),
+            ("warm", stopped(Kept::Disk)),
+            ("warm_stopped", stopped(Kept::Disk)),
+            ("cold", stopped(Kept::Disk)),
+            ("suspended", stopped(Kept::Memory)),
+            ("paused", Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: Some(Kept::Memory) }),
+            ("stopping", kit::stopping()),
+            ("booting", kit::starting()),
+            ("novel", Observation::Unknown { reason: UnknownReason::ProviderStateUnknown }),
+        ] {
+            assert_eq!(kit::observe(STATES, status), expected, "{status}");
+        }
+        let mut state = kit::observe(STATES, "cold");
+        cause(&mut state, Some(&Reason { reason: Some("spend_limit".into()) }));
+        assert_eq!(state, Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: Some(Kept::Disk) });
+        let mut state = kit::observe(STATES, "cold");
+        cause(&mut state, Some(&Reason { reason: None }));
+        assert_eq!(state, stopped(Kept::Disk));
+    }
+
+    // A stream answer is read line by line: blank lines skipped, a line of
+    // a type the module does not read kept as other, a changefeed record
+    // with the fields it changed, and an `error` line the call's error.
+    #[test]
+    fn stream_lines_are_parsed() {
+        let body = br#"{"type":"heartbeat"}
+
+{"type":"sprite","sprite":{"name":"a","status":"stopping","updated_at_ms":1},"changed":["status"]}
+{"type":"sprite","sprite":{"name":"b","status":"running"}}
+{"type":"sprite_deleted","name":"c"}
+"#;
+        let parsed = lines("changefeed", body).unwrap();
+        assert!(matches!(parsed[0], Line::Other));
+        let Line::Sprite { sprite, changed } = &parsed[1] else { panic!() };
+        assert_eq!((&*sprite.status, changed.as_slice()), ("stopping", ["status".to_owned()].as_slice()));
+        assert!(matches!(&parsed[2], Line::Sprite { changed, .. } if changed.is_empty()));
+        assert!(matches!(parsed[3], Line::SpriteDeleted { .. }));
+        assert_eq!(parsed.len(), 4);
+        assert!(lines("exec", br#"{"type":"error","error":{"message":"no"}}"#).is_err());
+        assert!(lines("exec", b"not json").is_err());
+    }
+}
