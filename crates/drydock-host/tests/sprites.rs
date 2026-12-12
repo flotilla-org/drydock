@@ -670,11 +670,17 @@ async fn causes_are_reported_only_where_sprites_states_them() {
         (held.status, held.stop_reason, held.last_stop) = (status.into(), stop_reason, Some(json!({"reason": null})));
     };
     state("warm", None);
-    assert_eq!(h.provider.inspect(&row.id, &key()).await.unwrap().state, Observation::Stopped { cause: None });
+    assert_eq!(h.provider.inspect(&row.id, &key()).await.unwrap().state, Observation::Stopped { cause: None, kept: None });
     state("cold", Some(json!({"at": null, "reason": "spend_limit"})));
-    assert_eq!(h.provider.inspect(&row.id, &key()).await.unwrap().state, Observation::Stopped { cause: Some(StopCause::PausedByProvider) });
+    assert_eq!(
+        h.provider.inspect(&row.id, &key()).await.unwrap().state,
+        Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: None }
+    );
     state("paused", None);
-    assert_eq!(h.provider.inspect(&row.id, &key()).await.unwrap().state, Observation::Stopped { cause: Some(StopCause::PausedByProvider) });
+    assert_eq!(
+        h.provider.inspect(&row.id, &key()).await.unwrap().state,
+        Observation::Stopped { cause: Some(StopCause::PausedByProvider), kept: None }
+    );
 }
 
 // Exec runs the argv as root and reads Sprites' NDJSON lines: output, then
