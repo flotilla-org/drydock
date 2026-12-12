@@ -77,7 +77,7 @@ impl Harness {
             drydock_host::Host::new(drydock_host::reference::registry()).serve_unix(socket, std::future::pending()).await.unwrap();
         });
         let mut harness =
-            Self { dir, gateway, host, reference, daemon: None, api: Client::unix("/nonexistent").unwrap(), id: String::new() };
+            Self { dir, gateway, host, reference, daemon: None, api: Client::local("/nonexistent").unwrap(), id: String::new() };
         harness.start_daemon().await;
         let daemon = harness.daemon.as_ref().unwrap().0.clone();
         harness.id = daemon.launch(PROVIDER, &Default::default()).await.unwrap().id;
@@ -90,7 +90,7 @@ impl Harness {
 
     async fn start_daemon(&mut self) {
         for _ in 0..200 {
-            if Client::unix(&self.reference).unwrap().hello().await.is_ok() {
+            if Client::local(&self.reference).unwrap().hello().await.is_ok() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -120,7 +120,7 @@ impl Harness {
         let socket = run.join("api.sock");
         let (serving, path) = (daemon.clone(), socket.clone());
         let server = tokio::spawn(async move { serving.serve(&path, std::future::pending()).await.unwrap() });
-        self.api = Client::unix(&socket).unwrap();
+        self.api = Client::local(&socket).unwrap();
         for _ in 0..200 {
             if self.api.hello().await.is_ok() {
                 break;
@@ -486,7 +486,7 @@ async fn an_environment_destroyed_while_drydock_was_down_is_forgotten() {
     server.abort();
     let _ = server.await;
     drop(daemon);
-    let host = Client::unix(&h.reference).unwrap().credentialed(Some(Secret::new(std::env::var("PATH").unwrap())));
+    let host = Client::local(&h.reference).unwrap().credentialed(Some(Secret::new(std::env::var("PATH").unwrap())));
     host.destroy(PROVIDER, &h.id).await.unwrap();
     h.start_daemon().await;
     let keys = h.path("run/keys");
@@ -624,7 +624,7 @@ async fn a_put_on_an_environment_destroyed_behind_drydock_is_not_found() {
     let h = Harness::start().await;
     let request = InwardRequest { target: InwardTarget::Unix(unix(&h.path("cleat.sock"))) };
     let set = h.api.put_inward(PROVIDER, &h.id, "cleat", &request).await.unwrap().into_inner();
-    let host = Client::unix(&h.reference).unwrap().credentialed(Some(Secret::new(std::env::var("PATH").unwrap())));
+    let host = Client::local(&h.reference).unwrap().credentialed(Some(Secret::new(std::env::var("PATH").unwrap())));
     host.destroy(PROVIDER, &h.id).await.unwrap();
     let (api, id) = (h.api.clone(), h.id.clone());
     eventually(|| {

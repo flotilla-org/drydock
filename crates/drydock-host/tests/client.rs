@@ -207,7 +207,7 @@ impl rigging_http_client::HttpClient for Http {
 #[tokio::test]
 async fn version_mismatch_refused() {
     let http = Arc::new(Http { calls: Mutex::new(vec![]), version: "future" });
-    let client = Client::unix("/unused").unwrap().with_http(http.clone());
+    let client = Client::local("/unused").unwrap().with_http(http.clone());
     assert!(matches!(client.hello().await, Err(Error::VersionMismatch)));
     assert_eq!(http.calls.lock().unwrap().len(), 1);
 }
@@ -253,7 +253,7 @@ fn cache_budget_sequences(tc: hegel::TestCase) {
     let advances: Vec<_> = (0..count).map(|_| tc.draw(gs::integers::<u64>().min_value(0).max_value(4))).collect();
     tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
         let http = Arc::new(Http { calls: Mutex::new(vec![]), version: "1" });
-        let client = Client::unix("/unused").unwrap().with_http(http.clone());
+        let client = Client::local("/unused").unwrap().with_http(http.clone());
         let mut declaration: ProviderDeclaration = serde_json::from_value(serde_json::json!({"provider":"a","module":"memory","capabilities":{"workspace_root":"/","suspend_resume":false,"export":false,"egress":{"routes":[],"model":{"shapes":[],"enforced":"none","mutable_while_running":false}},"fallback_runner":false,"bootstrap":"bake","usage":false,"quota":false},"readiness":{"status":"ready"},"rate_limits":[],"ports":{"exec":false,"suspend_resume":false,"export":false,"usage":false,"quota":false},"ways_in":[{"way":"poll","interval_ms":10}]})).unwrap();
         declaration.rate_limits = vec![RateLimit { operation:"list".into(), requests, period_seconds:seconds }];
         let cache = StatusCache::new(client, &[declaration]);
@@ -344,7 +344,7 @@ async fn external_host_is_not_supervised() {
     host.ready(Duration::from_secs(5)).await.unwrap();
     let environment = host.client.provision("a", &request(prepare(&host.client).await)).await.unwrap().into_inner();
     drop(host);
-    let raw_client = Client::unix(socket).unwrap().credentialed(Some(Secret::new("snapshot")));
+    let raw_client = Client::local(socket).unwrap().credentialed(Some(Secret::new("snapshot")));
     assert_eq!(raw_client.inspect("a", &environment.id).await.unwrap(), environment);
     assert!(!server.is_finished());
     server.abort();
@@ -444,7 +444,7 @@ async fn builtin_credential_resolution_and_redaction() {
 #[tokio::test(start_paused = true)]
 async fn observer_failed_connect_is_paced() {
     let dir = tempfile::tempdir().unwrap();
-    let mut observer = Observer::new(Client::unix(dir.path().join("absent.sock")).unwrap(), None);
+    let mut observer = Observer::new(Client::local(dir.path().join("absent.sock")).unwrap(), None);
     assert!(observer.next().await.is_err());
     for millis in [100, 200, 400, 800, 1600, 3200, 5000, 5000] {
         let start = tokio::time::Instant::now();
@@ -552,7 +552,7 @@ async fn cache_does_not_block_other_providers() {
     b.provider = "b".into();
     declarations.push(b);
     let http = Arc::new(Slow { entered: tokio::sync::Notify::new(), release: tokio::sync::Notify::new() });
-    let cache = Arc::new(StatusCache::new(Client::unix("/unused").unwrap().with_http(http.clone()), &declarations));
+    let cache = Arc::new(StatusCache::new(Client::local("/unused").unwrap().with_http(http.clone()), &declarations));
     let reader = cache.clone();
     let a = tokio::spawn(async move { reader.list("a").await });
     http.entered.notified().await;

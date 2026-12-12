@@ -1112,9 +1112,9 @@ pub(crate) async fn open_host(
                     .spawn()
                     .map_err(|e| format!("discover {}: {e}", option.name))?,
             );
-            Client::unix(socket)
+            Client::local(socket)
         }
-        HostConnection::ExternalUnix { path } => Client::unix(path),
+        HostConnection::ExternalUnix { path } => Client::local(path),
         HostConnection::External { url, token_file } => {
             Client::external(url, crate::read_bearer_token(token_file).await.map_err(|e| e.to_string())?)
         }

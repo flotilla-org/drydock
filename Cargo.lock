@@ -2205,7 +2205,7 @@ dependencies = [
 [[package]]
 name = "rigging-http-client"
 version = "0.1.0"
-source = "git+https://github.com/flotilla-org/rigging?branch=main#f315f58accb70efc579117afcbdb4613f0f8c26a"
+source = "git+https://github.com/flotilla-org/rigging?branch=main#c68e22025148658f376ffb7f362b0e1c52ec97e3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2219,13 +2219,14 @@ dependencies = [
 [[package]]
 name = "rigging-http-serve"
 version = "0.1.0"
-source = "git+https://github.com/flotilla-org/rigging?branch=main#f315f58accb70efc579117afcbdb4613f0f8c26a"
+source = "git+https://github.com/flotilla-org/rigging?branch=main#c68e22025148658f376ffb7f362b0e1c52ec97e3"
 dependencies = [
  "axum",
  "getrandom 0.3.4",
  "hyper",
  "hyper-util",
  "libc",
+ "rigging-stream",
  "sha2",
  "subtle",
  "tempfile",
@@ -2235,15 +2236,16 @@ dependencies = [
 [[package]]
 name = "rigging-paths"
 version = "0.1.0"
-source = "git+https://github.com/flotilla-org/rigging?branch=main#f315f58accb70efc579117afcbdb4613f0f8c26a"
+source = "git+https://github.com/flotilla-org/rigging?branch=main#c68e22025148658f376ffb7f362b0e1c52ec97e3"
 dependencies = [
  "rigging-process",
+ "sha2",
 ]
 
 [[package]]
 name = "rigging-process"
 version = "0.1.0"
-source = "git+https://github.com/flotilla-org/rigging?branch=main#f315f58accb70efc579117afcbdb4613f0f8c26a"
+source = "git+https://github.com/flotilla-org/rigging?branch=main#c68e22025148658f376ffb7f362b0e1c52ec97e3"
 dependencies = [
  "async-trait",
  "libc",
@@ -2251,12 +2253,13 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rigging-relay-protocol"
 version = "0.1.0"
-source = "git+https://github.com/flotilla-org/rigging?branch=main#f315f58accb70efc579117afcbdb4613f0f8c26a"
+source = "git+https://github.com/flotilla-org/rigging?branch=main#c68e22025148658f376ffb7f362b0e1c52ec97e3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2265,7 +2268,7 @@ dependencies = [
 [[package]]
 name = "rigging-replay-testkit"
 version = "0.1.0"
-source = "git+https://github.com/flotilla-org/rigging?branch=main#f315f58accb70efc579117afcbdb4613f0f8c26a"
+source = "git+https://github.com/flotilla-org/rigging?branch=main#c68e22025148658f376ffb7f362b0e1c52ec97e3"
 dependencies = [
  "async-trait",
  "axum",
@@ -2286,7 +2289,7 @@ dependencies = [
 [[package]]
 name = "rigging-ssh"
 version = "0.1.0"
-source = "git+https://github.com/flotilla-org/rigging?branch=main#f315f58accb70efc579117afcbdb4613f0f8c26a"
+source = "git+https://github.com/flotilla-org/rigging?branch=main#c68e22025148658f376ffb7f362b0e1c52ec97e3"
 dependencies = [
  "async-trait",
  "rigging-process",
@@ -2298,15 +2301,17 @@ dependencies = [
 [[package]]
 name = "rigging-stream"
 version = "0.1.0"
-source = "git+https://github.com/flotilla-org/rigging?branch=main#f315f58accb70efc579117afcbdb4613f0f8c26a"
+source = "git+https://github.com/flotilla-org/rigging?branch=main#c68e22025148658f376ffb7f362b0e1c52ec97e3"
 dependencies = [
+ "rigging-process",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rigging-tls"
 version = "0.1.0"
-source = "git+https://github.com/flotilla-org/rigging?branch=main#f315f58accb70efc579117afcbdb4613f0f8c26a"
+source = "git+https://github.com/flotilla-org/rigging?branch=main#c68e22025148658f376ffb7f362b0e1c52ec97e3"
 dependencies = [
  "reqwest",
  "rustls",
