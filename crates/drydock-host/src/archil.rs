@@ -37,6 +37,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const ARCHIL: Vendor = Vendor("Archil");
+/// How long a process connection may take to answer `started`: the
+/// connection call, the WebSocket dial and the start together.
+const START_SECONDS: u64 = 60;
 /// Where the tools image puts the agent, whose bridge the relay runs.
 const AGENT: &str = "/opt/drydock/drydock-agent";
 
@@ -477,6 +480,8 @@ impl Provider for Archil {
             "stopping" => Err(not_yet("stopping")),
             // Archil refuses a stop while a pause is in progress.
             "pausing" => Err(not_yet("pausing")),
+            // pending, running or paused: Archil stops a paused sandbox too,
+            // reusing its disk checkpoint.
             status => {
                 self.change(id, "stop", c).await?;
                 Err(not_yet(&format!("{status}, now asked to stop")))
@@ -510,7 +515,14 @@ impl SuspendResume for Archil {
 impl Archil {
     /// A process connection to the sandbox, `start` sent on it, and Archil's
     /// `started` answer read.
+    /// Archil must answer `started`, or refuse, within [`START_SECONDS`].
     async fn start(&self, id: &str, start: wire::Start, c: &Credentials) -> Result<wire::Process> {
+        match tokio::time::timeout(Duration::from_secs(START_SECONDS), self.connect_and_start(id, start, c)).await {
+            Ok(process) => process,
+            Err(_) => Err(ProtocolError::unavailable(format!("Archil did not start the process within {START_SECONDS}s"), None)),
+        }
+    }
+    async fn connect_and_start(&self, id: &str, start: wire::Start, c: &Credentials) -> Result<wire::Process> {
         let url = self.sandbox_url(id, &["connections"])?;
         let connection: Envelope<Connection> = self.api.call(Method::POST, url, Body::None, c).await?;
         let protocols = format!("{}, {}{}", wire::PROTOCOL, wire::TOKEN_PREFIX, connection.data.token);
@@ -584,13 +596,16 @@ trap - EXIT HUP INT TERM"#;
 impl GuestFiles for Archil {
     async fn put(&self, id: &str, file: GuestFile, bytes: Bytes, c: &Credentials) -> Result<()> {
         let path = std::path::Path::new(&file.path);
+        if !path.is_absolute() {
+            return Err(refused(format!("{} is not an absolute path", file.path)));
+        }
         let (Some(parent), Some(name)) = (path.parent().and_then(|p| p.to_str()), path.file_name().and_then(|n| n.to_str())) else {
             return Err(refused(format!("{} names no file", file.path)));
         };
         let env = BTreeMap::from([
             ("ARCHIL_FILE_PARENT".to_owned(), parent.to_owned()),
             ("ARCHIL_FILE_TARGET".to_owned(), file.path.clone()),
-            ("ARCHIL_FILE_TEMP".to_owned(), format!("{parent}/.{name}.drydock-upload")),
+            ("ARCHIL_FILE_TEMP".to_owned(), format!("{}/.{name}.drydock-upload", parent.trim_end_matches('/'))),
             ("ARCHIL_FILE_MODE".to_owned(), format!("{:o}", file.mode)),
         ]);
         let within = Duration::from_secs(self.settings.upload_seconds);
@@ -790,6 +805,19 @@ mod wire {
         })
     }
 
+    /// Counts `len` bytes of output, stdout or stderr alike, against the credit
+    /// drydock granted, and gives the window update returning it once half
+    /// the window is used. What is returned is at most half the window plus
+    /// one frame, well inside the update's `u32`.
+    fn returned(unreturned: &mut u64, len: usize) -> Option<Message> {
+        *unreturned += cost(len);
+        if *unreturned < RECEIVE_WINDOW / 2 {
+            return None;
+        }
+        let bytes = u32::try_from(std::mem::take(unreturned)).expect("returned credit is under half the window plus one frame");
+        Some(frame(Client::WindowUpdate(WindowUpdate { bytes })))
+    }
+
     /// One started process: its connection, the stdin credit Archil has
     /// granted, and the output credit drydock has used and not yet returned.
     pub struct Process {
@@ -802,7 +830,9 @@ mod wire {
         /// Archil's `started` or its refusal.
         pub async fn start(mut socket: WebSocket, start: Start) -> Result<Self> {
             socket.send(frame(Client::Start(start))).await.map_err(transport)?;
-            let grant = WindowUpdate { bytes: (RECEIVE_WINDOW - INITIAL_WINDOW) as u32 };
+            const GRANT: u32 = (RECEIVE_WINDOW - INITIAL_WINDOW) as u32;
+            const _: () = assert!(RECEIVE_WINDOW - INITIAL_WINDOW <= u32::MAX as u64);
+            let grant = WindowUpdate { bytes: GRANT };
             socket.send(frame(Client::WindowUpdate(grant))).await.map_err(transport)?;
             let mut process = Self { socket, credit: INITIAL_WINDOW, unreturned: 0 };
             loop {
@@ -823,10 +853,8 @@ mod wire {
         }
         /// Returns output credit once half the window is used, as the SDKs do.
         async fn used(&mut self, len: usize) -> Result<()> {
-            self.unreturned += cost(len);
-            if self.unreturned >= RECEIVE_WINDOW / 2 {
-                let bytes = std::mem::take(&mut self.unreturned) as u32;
-                self.socket.send(frame(Client::WindowUpdate(WindowUpdate { bytes }))).await.map_err(transport)?;
+            if let Some(update) = returned(&mut self.unreturned, len) {
+                self.socket.send(update).await.map_err(transport)?;
             }
             Ok(())
         }
@@ -901,20 +929,16 @@ mod wire {
                         message = frames_in.next() => {
                             let Some(Ok(message)) = message else { break };
                             match event(message) {
-                                Ok(Event::Output { stderr: false, data }) => {
-                                    if writer.write_all(&data).await.is_err() {
+                                Ok(Event::Output { stderr, data }) => {
+                                    // Stderr is dropped, but its credit is returned too.
+                                    if !stderr && writer.write_all(&data).await.is_err() {
                                         break;
                                     }
-                                    unreturned += cost(data.len());
-                                    if unreturned >= RECEIVE_WINDOW / 2 {
-                                        let bytes = std::mem::take(&mut unreturned) as u32;
-                                        if frames_out.send(frame(Client::WindowUpdate(WindowUpdate { bytes }))).await.is_err() {
-                                            break;
-                                        }
+                                    if let Some(update) = returned(&mut unreturned, data.len())
+                                        && frames_out.send(update).await.is_err()
+                                    {
+                                        break;
                                     }
-                                }
-                                Ok(Event::Output { stderr: true, data }) => {
-                                    unreturned += cost(data.len());
                                 }
                                 Ok(Event::Credit(bytes)) => credit += bytes,
                                 Ok(Event::Other) => {}

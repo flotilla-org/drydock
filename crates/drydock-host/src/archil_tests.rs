@@ -318,7 +318,11 @@ impl Endpoint {
                             .unwrap();
                         read = 0;
                     }
-                    if echo {
+                    if echo && data == b"noisy" {
+                        // More stderr than the whole 8 MiB window, then a word on stdout.
+                        pending.extend((0..200).map(|_| Server::Stderr(Output { offset: 0, data: vec![b'e'; MAX_DATA] })));
+                        pending.push_back(stdout(b"done"));
+                    } else if echo {
                         pending.push_back(Server::Stdout(Output { offset: 0, data: data.clone() }));
                     }
                     stdin.extend(data);
@@ -696,6 +700,11 @@ async fn files_upload_through_stdin() {
     assert_eq!(start.env["ARCHIL_FILE_TEMP"], "/opt/drydock/.drydock-agent.drydock-upload");
     assert_eq!(start.env["ARCHIL_FILE_MODE"], "755");
     assert!(endpoint.chunks.lock().unwrap().iter().all(|n| *n <= MAX_DATA));
+    // A relative path names no place in the sandbox: refused before any call.
+    let relative = GuestFile { path: "drydock-agent".into(), mode: 0o755 };
+    let refused = provider.operations().files.unwrap().put("sb", relative, Bytes::from_static(b"x"), &credentials()).await;
+    assert!(matches!(refused, Err(ProtocolError::Refused { .. })), "{refused:?}");
+    assert_eq!(endpoint.starts.lock().unwrap().len(), 1);
 }
 
 // The relay is the agent's bridge as an Archil process: bytes in are its
@@ -714,4 +723,40 @@ async fn relay_carries_the_bridge() {
     stream.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty());
     assert_eq!(endpoint.starts.lock().unwrap()[0].command, "exec /opt/drydock/drydock-agent --bridge");
+}
+
+// The relay drops the bridge's stderr but returns its credit, so a noisy
+// stderr cannot use up Archil's window and stall stdout.
+#[tokio::test]
+async fn relay_returns_credit_for_stderr() {
+    let (provider, _) = guest(|_, _| vec![exit(0)]).await;
+    let mut stream = provider.relay("sb", &credentials()).await.unwrap();
+    stream.write_all(b"noisy").await.unwrap();
+    let mut answer = [0; 4];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut answer)).await.expect("stdout after the stderr").unwrap();
+    assert_eq!(&answer, b"done");
+}
+
+// A process connection that never answers `started` is unavailable once the
+// start's deadline passes, not a hang.
+#[tokio::test(start_paused = true)]
+async fn a_start_archil_never_answers_ends() {
+    let archil = Arc::new(ControlPlane::default());
+    archil.put("sb", "running", json!({}));
+    let (dialer, mut listener) = drydock_transport::memory();
+    tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        // tungstenite's callback type, which this test does not choose.
+        #[allow(clippy::result_large_err)]
+        let accept = |_: &Request, mut response: Response| -> std::result::Result<Response, ErrorResponse> {
+            response.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL.parse().unwrap());
+            Ok(response)
+        };
+        let mut socket = tokio_tungstenite::accept_hdr_async(stream, accept).await.unwrap();
+        // Reads the start and says nothing.
+        while socket.next().await.is_some() {}
+    });
+    let provider = module(archil, Arc::new(dialer));
+    let silent = Guest::run(&*provider, "sb", "true", BTreeMap::new(), &credentials()).await;
+    assert!(matches!(silent, Err(ProtocolError::Unavailable { ref reason, .. }) if reason.contains("did not start")), "{silent:?}");
 }
