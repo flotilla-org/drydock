@@ -64,6 +64,10 @@ struct Vendor {
     suspend_falls_back: Option<String>,
     /// When set, a start of a suspended Sprite boots it and says this reason.
     start_boots: Option<String>,
+    /// How the create answers, when not as Sprites did live: `stream` an
+    /// NDJSON stream whose last line is an error, `garbled` a 201 whose
+    /// JSON body is not a Sprite.
+    create_answer: Option<&'static str>,
     /// When set, reading this Sprite's network rules is a 503.
     policy_unavailable: Option<String>,
     clock: i64,
@@ -199,9 +203,20 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
                 last_start: None,
                 last_stop: None,
             };
-            let answer = record(&name, &held);
+            // As Sprites answered live on 2026-12-12: 201, `application/json`,
+            // the Sprite itself, with `"type": "sprite"` among its fields.
+            let mut answer = record(&name, &held);
+            answer["type"] = json!("sprite");
+            let mode = v.create_answer;
             v.sprites.insert(name, held);
-            (StatusCode::CREATED, axum::Json(answer)).into_response()
+            match mode {
+                Some("stream") => ndjson(vec![
+                    json!({"type": "sprite_status", "status": "creating"}),
+                    json!({"type": "error", "error": {"code": "image_pull_failed", "message": "no such image"}}),
+                ]),
+                Some("garbled") => (StatusCode::CREATED, axum::Json(json!({"type": "sprite", "name": 7}))).into_response(),
+                _ => (StatusCode::CREATED, axum::Json(answer)).into_response(),
+            }
         }
         ("GET", ["v1", "sprites"]) => {
             // Takes `prefix`, `max_results` (1 to 500) and `continuation_token`; a label is ignored.
@@ -458,6 +473,27 @@ async fn launch_puts_rules_on_a_stopped_sprite_then_starts_it() {
     assert_eq!(h.held(&name).rules, [json!({"domain": "pypi.org", "action": "allow"})]);
     assert_eq!((row.state, row.egress, row.label.as_deref()), (Observation::Running, Enforcement::Enforced, Some("Crew/Vessel 1")));
     assert_eq!(row.granted_size, Some(Size { cpus: 2.0, memory_bytes: 4 << 30, disk_bytes: Some(20 << 30) }));
+}
+
+// A create's answer is read by its content type. A stream's error line is
+// the create's failure; a success whose body cannot be read leaves the
+// Sprite made, by the name the module gave it, not unknown.
+#[tokio::test]
+async fn a_create_answer_is_read_by_its_content_type() {
+    let h = sprites("shared_account").await;
+    h.vendor.lock().unwrap().create_answer = Some("stream");
+    let failure = h.provider.provision(request("streamed", EgressRequest::Open), &key()).await.unwrap_err();
+    assert!(matches!(&failure.error, ProtocolError::Refused { reason } if reason.contains("no such image")), "{:?}", failure.error);
+    h.vendor.lock().unwrap().create_answer = Some("garbled");
+    let failure = h.provider.provision(request("garbled", EgressRequest::Open), &key()).await.unwrap_err();
+    let made = h
+        .log()
+        .iter()
+        .find_map(|l| {
+            l.strip_prefix("create ").and_then(|l| l.strip_suffix(" start=false")).filter(|n| n.starts_with("garbled")).map(str::to_owned)
+        })
+        .unwrap();
+    assert_eq!(failure.left, Left::Made { provider: "fly".into(), id: made });
 }
 
 // Open egress puts no rules on: the Sprite starts as created.

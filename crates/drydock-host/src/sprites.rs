@@ -537,15 +537,39 @@ impl Sprites {
     }
 }
 
+/// A create's success answer, read by its content type: `application/json`
+/// is the Sprite itself (which carries `"type": "sprite"` among its own
+/// fields, seen live on 2026-12-12), and an NDJSON stream is lines, an
+/// `error` line among them the create's failure. The outer error is that
+/// failure; the inner, an answer that cannot be read: Sprites said it made
+/// the Sprite, and its name is the module's, so it is reported made.
+fn created(operation: &str, response: &http::Response<Bytes>) -> std::result::Result<Result<()>, ProvisionFailure> {
+    let content_type = response.headers().get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let media = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let body = response.body();
+    Ok(match media.as_str() {
+        "application/json" => serde_json::from_slice::<Sprite>(body).map(|_| ()).map_err(|_| SPRITES.incomplete(operation)),
+        "application/x-ndjson" | "application/jsonl" => {
+            for line in body.split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
+                let Ok(value) = serde_json::from_slice::<Value>(line) else { return Ok(Err(SPRITES.incomplete(operation))) };
+                if value.get("type").and_then(Value::as_str) == Some("error") {
+                    let Ok(Line::Error { error, code }) = serde_json::from_value::<Line>(value) else {
+                        return Ok(Err(SPRITES.incomplete(operation)));
+                    };
+                    return Err(ProvisionFailure::creating(stream_error(operation, error.as_ref(), code.as_deref())));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(refused(format!("{SPRITES} answered {operation} with {content_type:?}, which the module does not read"))),
+    })
+}
+
 /// The lines of a stream answer; an `error` line is the call's error.
 fn lines(operation: &str, body: &[u8]) -> Result<Vec<Line>> {
     let mut lines = Vec::new();
     for line in body.split(|b| *b == b'\n').filter(|l| !l.trim_ascii().is_empty()) {
         let value: Value = serde_json::from_slice(line).map_err(|_| SPRITES.incomplete(operation))?;
-        // A create may answer with the Sprite itself, which is no stream line.
-        if value.get("type").is_none() {
-            continue;
-        }
         match serde_json::from_value::<Line>(value).map_err(|_| SPRITES.incomplete(operation))? {
             Line::Error { error, code } => return Err(stream_error(operation, error.as_ref(), code.as_deref())),
             line => lines.push(line),
@@ -670,15 +694,18 @@ impl Provider for Sprites {
         let labels: Vec<String> = [label(LABEL_TAG, &r.label)?].into_iter().chain(self.owner_label()).collect();
         let body = json!({"name": name, "labels": labels, "start": false, "config": config});
         let url = self.api.url(&["sprites"])?;
-        // Sprites may answer 201 with the Sprite, or stream: either way an
-        // error line is the create's failure.
-        let created = self.stream(Method::POST, url, Body::json(&body)?, c, self.settings.create_seconds).await;
-        match created {
-            Err(ProtocolError::Conflict { .. }) => return self.existing(&name, rules.is_some(), c).await,
-            Err(error) => return Err(ProvisionFailure::creating(error)),
-            Ok(_) => {}
+        let operation = operation(&Method::POST, &url);
+        let timeout = Some(Duration::from_secs(self.settings.create_seconds));
+        let response = self.api.send_within(Method::POST, url, Body::json(&body)?, c, true, &[], timeout).await;
+        let response = response.map_err(ProvisionFailure::creating)?;
+        if !response.status().is_success() {
+            return match self.api.failure(&operation, &response) {
+                ProtocolError::Conflict { .. } => self.existing(&name, rules.is_some(), c).await,
+                error => Err(ProvisionFailure::creating(error)),
+            };
         }
         let left = |error| ProvisionFailure { error, left: Left::Made { provider: self.name.clone(), id: name.clone() } };
+        created(&operation, &response)?.map_err(left)?;
         if let Some(rules) = rules {
             let url = self.sprite_url(&name, &["policy", "network"]).map_err(left)?;
             let body = Body::json(&json!({"rules": rules})).map_err(left)?;
