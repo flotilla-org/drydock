@@ -1308,7 +1308,8 @@ mod feed {
     // A line the module cannot deliver (a vendor's error line among them) is
     // lost from the stream, so the feed is opened again, and listed after,
     // a second later and then twice as long each time: an error line after
-    // every open does not reset the pauses. A stream that has stayed open a
+    // every open does not reset the pauses, nor does a line delivered on a
+    // stream that fails within the minute. A stream that has stayed open a
     // minute and delivers is working, and starts them again.
     #[tokio::test(start_paused = true)]
     async fn an_undeliverable_line_opens_the_feed_again_with_growing_pauses() {
@@ -1322,6 +1323,10 @@ mod feed {
             opened.push(tokio::time::Instant::now());
             assert_eq!(h.next().await, "list");
             let mut stream = h.streams.recv().await.unwrap();
+            if n == 1 {
+                // Delivered, but on a stream open less than a minute.
+                stream.write_all(b"{\"id\":\"x\",\"state\":\"running\"}\n").await.unwrap();
+            }
             if n == 2 {
                 tokio::time::sleep(std::time::Duration::from_secs(61)).await;
                 stream.write_all(b"{\"id\":\"x\",\"state\":\"running\"}\n").await.unwrap();

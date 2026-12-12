@@ -54,7 +54,9 @@ impl Reader {
     }
     /// A line was delivered. A stream that has stayed open as long as the
     /// longest pause, and delivers, is working: a later failure starts its
-    /// pauses again. A stream that fails sooner, after one line or on an
+    /// pauses again. The longest pause is the threshold because a stream
+    /// that fails sooner would, reset, be opened more often than the pauses
+    /// allow a failing one. A stream that fails sooner, after one line or on an
     /// error line, keeps doubling them. Only a delivery resets them: a
     /// stream with no heartbeat that stays open quietly for long, then
     /// drops, is opened again after the pause before.
