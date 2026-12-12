@@ -3,7 +3,8 @@
 //! (https://api.sprites.dev/openapi.json?version=beta-2026-12-01 and
 //! `ssh docs@sprites.dev`): every request carries the Bearer and the beta
 //! header, names, labels, configs and network rules are checked as Sprites
-//! checks them, a second create of a name is 409, a get by id is 404, list
+//! checks them, a create of a name it holds is 409 (two sent together both
+//! answer 201, as measured live), a get by id is 404, list
 //! ignores a label filter, and the changefeed honours one. Where the
 //! operator's trial of 2026-12-11 saw otherwise than the documents, the
 //! stand-in does as the trial saw: a Sprite with network rules suspends.
@@ -172,62 +173,13 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
     if let ("POST", ["v1", "sprites", name, "policy", "network"]) = (parts.method.as_str(), &path[..]) {
         return put_rules(&vendor, name, json_body()).await;
     }
+    if let ("POST", ["v1", "sprites"]) = (parts.method.as_str(), &path[..]) {
+        return create(&vendor, json_body()).await;
+    }
     let mut v = vendor.lock().unwrap();
     v.clock += 1;
     let now = v.clock;
     match (parts.method.as_str(), &path[..]) {
-        ("POST", ["v1", "sprites"]) => {
-            let Some(body) = json_body() else { return refusal(StatusCode::BAD_REQUEST, "invalid_request", "a JSON body") };
-            let name = body["name"].as_str().unwrap_or("").to_lowercase();
-            let labels: Vec<String> = serde_json::from_value(body["labels"].clone()).unwrap_or_default();
-            if let Some(message) = label_refusal(&labels) {
-                return refusal(StatusCode::BAD_REQUEST, "invalid_config", &message);
-            }
-            let config = &body["config"];
-            let image = config["image_url"].as_str().unwrap_or("");
-            let ok = valid_name(&name)
-                && labels.len() <= 64
-                && (image.contains('@') || image.rsplit_once(':').is_some_and(|(_, tag)| tag != "latest"))
-                && config["max_cpus"].as_u64().is_some_and(|c| (1..=16).contains(&c))
-                && config["max_ram_gb"].as_f64().is_some_and(|m| m > 0.0 && m <= 32.0)
-                && config.get("max_disk_gb").is_none_or(|d| d.as_f64().is_some_and(|d| d > 0.0 && d <= 1024.0))
-                && [json!(true), json!(false), json!("warm"), json!("suspend")].contains(&config["auto_idle"])
-                && config.get("idle_timeout_ms").is_none_or(|t| t.as_u64().is_some_and(|t| (10_000..=86_400_000).contains(&t)))
-                && config.get("init").is_none_or(|i| ["auto", "systemd", "none"].contains(&i.as_str().unwrap_or("")));
-            if !ok {
-                return refusal(StatusCode::BAD_REQUEST, "invalid_config", "the create does not meet Sprites' rules");
-            }
-            if v.sprites.contains_key(&name) {
-                return (StatusCode::CONFLICT, axum::Json(json!({"error": "a Sprite with this name exists"}))).into_response();
-            }
-            let start = body["start"].as_bool().unwrap_or(true);
-            v.log.push(format!("create {name} start={start}"));
-            v.created.push(body.clone());
-            let held = Held {
-                labels,
-                status: if start { "running" } else { "cold" }.into(),
-                config: config.clone(),
-                rules: vec![],
-                updated_at_ms: now,
-                stop_reason: None,
-                last_start: None,
-                last_stop: None,
-            };
-            // As Sprites answered live on 2026-12-12: 201, `application/json`,
-            // the Sprite itself, with `"type": "sprite"` among its fields.
-            let mut answer = record(&name, &held);
-            answer["type"] = json!("sprite");
-            let mode = v.create_answer;
-            v.sprites.insert(name, held);
-            match mode {
-                Some("stream") => ndjson(vec![
-                    json!({"type": "sprite_status", "status": "creating"}),
-                    json!({"type": "error", "error": {"code": "image_pull_failed", "message": "no such image"}}),
-                ]),
-                Some("garbled") => (StatusCode::CREATED, axum::Json(json!({"type": "sprite", "name": 7}))).into_response(),
-                _ => (StatusCode::CREATED, axum::Json(answer)).into_response(),
-            }
-        }
         ("GET", ["v1", "sprites"]) => {
             // Takes `prefix`, `max_results` (1 to 500) and `continuation_token`; a label is ignored.
             let max = first("max_results").and_then(|m| m.parse::<usize>().ok()).unwrap_or(50);
@@ -363,6 +315,68 @@ async fn serve(State(vendor): State<Shared>, request: Request) -> Response {
     }
 }
 
+/// A create. It takes a while, and Sprites does not hold the name until it
+/// ends: two creates of one name sent together both answer 201, with the
+/// one Sprite (measured live on 2026-12-12), while a create of a name
+/// already held is 409.
+async fn create(vendor: &Shared, body: Option<Value>) -> Response {
+    let Some(body) = body else { return refusal(StatusCode::BAD_REQUEST, "invalid_request", "a JSON body") };
+    let name = body["name"].as_str().unwrap_or("").to_lowercase();
+    let labels: Vec<String> = serde_json::from_value(body["labels"].clone()).unwrap_or_default();
+    if let Some(message) = label_refusal(&labels) {
+        return refusal(StatusCode::BAD_REQUEST, "invalid_config", &message);
+    }
+    let config = &body["config"];
+    let image = config["image_url"].as_str().unwrap_or("");
+    let ok = valid_name(&name)
+        && labels.len() <= 64
+        && (image.contains('@') || image.rsplit_once(':').is_some_and(|(_, tag)| tag != "latest"))
+        && config["max_cpus"].as_u64().is_some_and(|c| (1..=16).contains(&c))
+        && config["max_ram_gb"].as_f64().is_some_and(|m| m > 0.0 && m <= 32.0)
+        && config.get("max_disk_gb").is_none_or(|d| d.as_f64().is_some_and(|d| d > 0.0 && d <= 1024.0))
+        && [json!(true), json!(false), json!("warm"), json!("suspend")].contains(&config["auto_idle"])
+        && config.get("idle_timeout_ms").is_none_or(|t| t.as_u64().is_some_and(|t| (10_000..=86_400_000).contains(&t)))
+        && config.get("init").is_none_or(|i| ["auto", "systemd", "none"].contains(&i.as_str().unwrap_or("")));
+    if !ok {
+        return refusal(StatusCode::BAD_REQUEST, "invalid_config", "the create does not meet Sprites' rules");
+    }
+    let start = body["start"].as_bool().unwrap_or(true);
+    {
+        let mut v = vendor.lock().unwrap();
+        if v.sprites.contains_key(&name) {
+            return refusal(StatusCode::CONFLICT, "conflict", &format!("A sprite named {name} already exists"));
+        }
+        v.log.push(format!("create {name} start={start}"));
+        v.created.push(body.clone());
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut v = vendor.lock().unwrap();
+    v.clock += 1;
+    let now = v.clock;
+    let held = v.sprites.entry(name.clone()).or_insert_with(|| Held {
+        labels,
+        status: if start { "running" } else { "cold" }.into(),
+        config: config.clone(),
+        rules: vec![],
+        updated_at_ms: now,
+        stop_reason: None,
+        last_start: None,
+        last_stop: None,
+    });
+    // As Sprites answered live on 2026-12-12: 201, `application/json`,
+    // the Sprite itself, with `"type": "sprite"` among its fields.
+    let mut answer = record(&name, held);
+    answer["type"] = json!("sprite");
+    match v.create_answer {
+        Some("stream") => ndjson(vec![
+            json!({"type": "sprite_status", "status": "creating"}),
+            json!({"type": "error", "error": {"code": "image_pull_failed", "message": "no such image"}}),
+        ]),
+        Some("garbled") => (StatusCode::CREATED, axum::Json(json!({"type": "sprite", "name": 7}))).into_response(),
+        _ => (StatusCode::CREATED, axum::Json(answer)).into_response(),
+    }
+}
+
 /// A Sprite's new rules. The change takes a while, and Sprites refuses
 /// another change of the Sprite's rules meanwhile, as it did live on
 /// 2026-12-12: 409 `network_policy_update_in_progress`.
@@ -430,7 +444,7 @@ struct Harness {
     provider: Arc<dyn Provider>,
     vendor: Shared,
     listener: drydock_transport::MemoryListener,
-    _stand_in: StandIn,
+    stand_in: StandIn,
 }
 async fn sprites(ownership: &str) -> Harness {
     sprites_named("fly", ownership).await
@@ -444,7 +458,7 @@ async fn sprites_named(instance: &str, ownership: &str) -> Harness {
     let config: ProviderConfiguration =
         serde_json::from_value(json!({"module": "sprites", "ownership": ownership, "settings": {}})).unwrap();
     let provider = module.configure(instance, &config, stand_in.http.clone()).await.unwrap();
-    Harness { provider, vendor, listener, _stand_in: stand_in }
+    Harness { provider, vendor, listener, stand_in }
 }
 fn key() -> Credentials {
     Credentials::new(Some(Secret::new(TOKEN)))
@@ -553,29 +567,63 @@ async fn a_second_provision_of_a_label_finds_its_sprite() {
     assert_eq!(h.log().iter().filter(|l| l.starts_with("create")).count(), 1);
 }
 
-// Concurrent provisions of a label converge on the one Sprite. Sprites
-// refuses the second create, and refuses a second change of the Sprite's
-// rules while one is in flight; whichever provision is refused leaves the
-// rest to the other and reports the Sprite starting, for drydockd to wait
-// on. The rules go on once, before the one start.
+// Provisions of a label from two drydockds sharing an account converge on
+// the one Sprite. Both creates answer 201, as Sprites does when they race,
+// so both report it made; Sprites refuses a second change of its rules
+// while one is in flight, and the provision refused leaves the rest to the
+// other and reports the Sprite starting, for drydockd to wait on. The rules
+// go on once, before the one start.
 #[tokio::test]
-async fn concurrent_provisions_of_a_label_converge_on_one_sprite() {
+async fn provisions_from_two_drydockds_end_on_one_sprite() {
     let h = sprites("shared_account").await;
     let key = key();
     let (a, b) = tokio::join!(
         h.provider.provision(request("vessel", deny(&["pypi.org"])), &key),
         h.provider.provision(request("vessel", deny(&["pypi.org"])), &key),
     );
+    let (a, b) = (a.unwrap().into_inner(), b.unwrap().into_inner());
+    assert_eq!(a.id, b.id);
+    assert!([&a.state, &b.state].contains(&&Observation::Transitioning { phase: TransitionPhase::Starting }), "{a:?} {b:?}");
+    let name = &a.id;
+    let log = h.log();
+    assert_eq!(log.iter().filter(|l| l.starts_with("create")).count(), 2, "{log:?}");
+    assert!(log.contains(&format!("rules {name} refused: in progress")), "{log:?}");
+    let steps: Vec<_> = log.iter().filter(|l| l.starts_with(&format!("rules {name} cold")) || l.starts_with("start")).collect();
+    assert_eq!(steps, [&format!("rules {name} cold"), &format!("start {name} rules=1")]);
+}
+
+// Sprites' create is not exclusive under a race, so the module declares no
+// exclusive label, and drydockd holds one provision of a label at a time:
+// two concurrent provisions through drydockd make one Sprite, one answered
+// created and the other existing.
+#[tokio::test]
+async fn drydockd_holds_concurrent_provisions_of_a_label_to_one_creation() {
+    use drydock::api::{ConfigUpdate, ProviderApi};
+    struct Via(Arc<dyn HttpClient>);
+    #[async_trait::async_trait]
+    impl Module for Via {
+        fn version(&self) -> &str {
+            "test"
+        }
+        async fn configure(&self, name: &str, config: &ProviderConfiguration, _: Arc<dyn HttpClient>) -> Result<Arc<dyn Provider>> {
+            SpritesModule::with_dialer(Arc::new(drydock_transport::memory().0)).configure(name, config, self.0.clone()).await
+        }
+    }
+    let h = sprites("shared_account").await;
+    assert!(!h.provider.capabilities().exclusive_label);
+    let host =
+        drydock::runtime::Runtime::new(Registry::from([("sprites".into(), Arc::new(Via(h.stand_in.http.clone())) as Arc<dyn Module>)]));
+    let configured = json!({"providers": {"fly": {"module": "sprites", "settings": {}, "ownership": "shared_account"}}});
+    host.configure(ConfigUpdate::Replace(serde_json::from_value(configured).unwrap())).await.unwrap();
+    host.credential("fly", Secret::new(TOKEN)).await.unwrap();
+    let r = request("vessel", deny(&["pypi.org"]));
+    let (a, b) = tokio::join!(ProviderApi::provision(&host, "fly", &r), ProviderApi::provision(&host, "fly", &r));
     let (a, b) = (a.unwrap(), b.unwrap());
     let created = [&a, &b].iter().filter(|p| matches!(p, Provisioned::Created(_))).count();
     let (a, b) = (a.into_inner(), b.into_inner());
     assert_eq!((created, a.id == b.id), (1, true), "{a:?} {b:?}");
-    assert!([&a.state, &b.state].contains(&&Observation::Transitioning { phase: TransitionPhase::Starting }), "{a:?} {b:?}");
-    let log = h.log();
-    let name = &a.id;
-    assert!(log.contains(&format!("rules {name} refused: in progress")), "{log:?}");
-    let steps: Vec<_> = log.iter().filter(|l| l.starts_with(&format!("rules {name} cold")) || l.starts_with("start")).collect();
-    assert_eq!(steps, [&format!("rules {name} cold"), &format!("start {name} rules=1")]);
+    let creates = h.log().iter().filter(|l| l.starts_with("create")).count();
+    assert_eq!(creates, 1);
 }
 
 // A Sprite named for the label that has never started is a launch cut
