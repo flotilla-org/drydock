@@ -856,6 +856,23 @@ mod wire {
         Some(frame(Client::WindowUpdate(WindowUpdate { bytes })))
     }
 
+    // Output credit is kept per frame at no less than the minimum cost, and
+    // returned in one window update once half the receive window is used.
+    #[test]
+    fn output_credit_returns_in_half_window_batches() {
+        let mut unreturned = 0;
+        assert!(returned(&mut unreturned, 1).is_none());
+        assert_eq!(unreturned, MIN_DATA_COST);
+        let mut sent = None;
+        while sent.is_none() {
+            sent = returned(&mut unreturned, 65_536);
+        }
+        let Some(Message::Binary(bytes)) = sent else { panic!("not a binary frame") };
+        let Some(Client::WindowUpdate(update)) = ClientFrame::decode(bytes).unwrap().body else { panic!("not a window update") };
+        assert_eq!(u64::from(update.bytes), RECEIVE_WINDOW / 2 + MIN_DATA_COST);
+        assert_eq!(unreturned, 0);
+    }
+
     /// One started process: its connection, the stdin credit Archil has
     /// granted, and the output credit drydock has used and not yet returned.
     pub struct Process {
@@ -1013,5 +1030,80 @@ mod wire {
 }
 
 #[cfg(test)]
-#[path = "archil_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+
+    fn size(cpus: f64, memory_mib: u64) -> Size {
+        Size { cpus, memory_bytes: memory_mib * MIB, disk_bytes: None }
+    }
+    fn host(h: &str) -> Destination {
+        Destination::Host { host: HostAddress::try_from(h.to_owned()).unwrap() }
+    }
+    fn cidr(c: &str) -> Destination {
+        Destination::Cidr { cidr: Cidr::try_from(c.to_owned()).unwrap() }
+    }
+
+    // Archil sizes in whole vCPUs and MiB in its ranges, and takes no disk size.
+    #[test]
+    fn sizes() {
+        assert_eq!(shape(&size(1.0, 256)).unwrap(), json!({"vcpu_count": 1, "mem_size_mib": 256}));
+        assert_eq!(shape(&size(32.0, 65536)).unwrap(), json!({"vcpu_count": 32, "mem_size_mib": 65536}));
+        for bad in [
+            size(0.5, 1024),
+            size(33.0, 1024),
+            size(0.0, 1024),
+            size(2.0, 255),
+            size(2.0, 65537),
+            Size { cpus: 2.0, memory_bytes: 1024 * MIB + 1, disk_bytes: None },
+            Size { cpus: 2.0, memory_bytes: 1024 * MIB, disk_bytes: Some(10 << 30) },
+        ] {
+            assert!(shape(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    // Deny-all is Archil's deny default with an allow entry per destination;
+    // a port or IPv6 is refused, not widened.
+    #[test]
+    fn egress_policy() {
+        assert_eq!(policy(&EgressRequest::Open).unwrap(), None);
+        let direct = vec![host("pypi.org"), cidr("140.82.112.4/32"), cidr("10.0.0.0/8"), host("pypi.org")];
+        let expected = json!({"egress": {"default": "deny", "allow": ["10.0.0.0/8", "140.82.112.4", "pypi.org"]}});
+        assert_eq!(policy(&EgressRequest::DenyAll { direct }).unwrap(), Some(expected));
+        let port = Destination::HostPort { host: HostAddress::try_from("pypi.org".to_owned()).unwrap(), port: Port::new(443).unwrap() };
+        for bad in [port, cidr("2001:db8::/32")] {
+            assert!(matches!(policy(&EgressRequest::DenyAll { direct: vec![bad] }), Err(ProtocolError::Refused { .. })));
+        }
+    }
+
+    // The label goes on encoded; Archil's 63 characters count the encoded
+    // form, and a label over them, or an empty one, is refused, not cut.
+    #[test]
+    fn labels_fit_archils_label_values() {
+        assert_eq!(label_tag("check/archil #1").unwrap(), "check_2farchil_20_231");
+        assert_eq!(label_tag(&"a".repeat(63)).unwrap().len(), 63);
+        for bad in ["/".repeat(22), String::new()] {
+            assert!(matches!(label_tag(&bad), Err(ProtocolError::Refused { .. })), "{bad:?}");
+        }
+    }
+
+    // Archil's errors read as `code: error`; 503 not_enabled is refused and
+    // other 503s unavailable, 429 rate limited, 401 a rejected credential.
+    #[test]
+    fn errors() {
+        let failure =
+            |status, body: &'static [u8]| Failure { vendor: ARCHIL, operation: "POST /api/sandboxes", status, body, retry_after: None };
+        match classify(&failure(409, br#"{"success":false,"error":"Image is not ready","code":"image_not_ready"}"#)) {
+            ProtocolError::Refused { reason } => assert!(reason.contains("image_not_ready: Image is not ready"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        let code = |status, code: &str| {
+            let body = format!(r#"{{"success":false,"error":"no","code":"{code}"}}"#).into_bytes().leak();
+            classify(&failure(status, body))
+        };
+        assert!(matches!(code(503, "not_enabled"), ProtocolError::Refused { .. }));
+        assert!(matches!(code(503, "no_capacity"), ProtocolError::Unavailable { .. }));
+        assert!(matches!(code(429, "rate_limited"), ProtocolError::RateLimited { .. }));
+        assert!(matches!(code(404, "sandbox_not_found"), ProtocolError::NotFound { .. }));
+        assert!(matches!(classify(&failure(401, b"Unauthorized")), ProtocolError::CredentialRejected { .. }));
+    }
+}
