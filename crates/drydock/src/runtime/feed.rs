@@ -38,7 +38,7 @@ pub(super) struct Reader {
 }
 impl Reader {
     pub(super) fn new(heartbeat_ms: Option<u64>) -> Self {
-        let silence = heartbeat_ms.filter(|ms| *ms > 0).map(|ms| Duration::from_millis(ms).saturating_mul(MISSED_HEARTBEATS));
+        let silence = heartbeat_ms.map(|ms| Duration::from_millis(ms).saturating_mul(MISSED_HEARTBEATS));
         let now = Instant::now();
         Self { silence, stream: None, line: Vec::new(), heard: now, retry_at: now, retry: FIRST_RETRY, opened: 0, lines: 0 }
     }
