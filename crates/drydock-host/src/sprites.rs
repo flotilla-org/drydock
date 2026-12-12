@@ -615,7 +615,11 @@ impl Provider for Sprites {
     /// state its network rules, so each of the instance's own is read with
     /// them, as inspect reads it: a row's egress is then the same whichever
     /// call reported it. Another instance's Sprites (on a shared account)
-    /// are dropped by drydockd, so their rules are not read.
+    /// are dropped by drydockd, so their rules are not read. A list costs
+    /// one request a page and one a Sprite of the instance's own. A failed
+    /// read fails the list, which drydockd answers by keeping what it holds:
+    /// a row's egress is enforced or advisory, with no unknown, so a row
+    /// without its rules would report a change that did not happen.
     async fn list(&self, c: &Credentials) -> Result<Vec<Environment>> {
         let mut url = self.api.url(&["sprites"])?;
         url.query_pairs_mut().append_pair("max_results", &PAGE.to_string());

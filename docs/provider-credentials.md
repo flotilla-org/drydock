@@ -409,7 +409,7 @@ Sprites are keyed by name: a get by a Sprite's `id` is 404. So an environment's 
 |---|---|
 | none: Sprites pulls the image by digest at create | prepare |
 | `POST /v1/sprites` (`"start": false`), then `POST /v1/sprites/{name}/policy/network` when egress is limited, then `POST /v1/sprites/{name}/start`, then `GET /v1/sprites/{name}` and `GET /v1/sprites/{name}/policy/network` | provision |
-| `GET /v1/sprites?max_results=500` (every page, by `continuation_token`), then `GET /v1/sprites/{name}/policy/network` for each of the instance's own Sprites, eight at a time | list |
+| `GET /v1/sprites?max_results=500` (every page, by `continuation_token`), then `GET /v1/sprites/{name}/policy/network` for each of the instance's own Sprites, eight at a time (so a list costs a request per page and one per Sprite; a failed read fails the list, and drydockd keeps what it holds) | list |
 | `GET /v1/sprites/{name}`, `GET /v1/sprites/{name}/policy/network` | inspect |
 | `DELETE /v1/sprites/{name}` | destroy |
 | `POST /v1/sprites/{name}/suspend`, `POST /v1/sprites/{name}/start` | suspend, resume (the resume token is the name; Sprites has no resume call) |
