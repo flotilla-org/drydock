@@ -30,6 +30,8 @@ pub(super) struct Reader {
     /// The part of a line read so far: kept here, so a cancelled read loses nothing.
     line: Vec<u8>,
     heard: Instant,
+    /// When the current stream opened.
+    since: Instant,
     retry_at: Instant,
     retry: Duration,
     /// Streams opened so far, and lines read on the current one: a line's delivery id.
@@ -40,7 +42,7 @@ impl Reader {
     pub(super) fn new(heartbeat_ms: Option<u64>) -> Self {
         let silence = heartbeat_ms.map(|ms| Duration::from_millis(ms).saturating_mul(MISSED_HEARTBEATS));
         let now = Instant::now();
-        Self { silence, stream: None, line: Vec::new(), heard: now, retry_at: now, retry: FIRST_RETRY, opened: 0, lines: 0 }
+        Self { silence, stream: None, line: Vec::new(), heard: now, since: now, retry_at: now, retry: FIRST_RETRY, opened: 0, lines: 0 }
     }
     /// Drop the stream; the next read opens it again, after a pause that
     /// doubles with each failure up to a minute.
@@ -49,6 +51,15 @@ impl Reader {
         self.line.clear();
         self.retry_at = Instant::now() + self.retry;
         self.retry = (self.retry * 2).min(LAST_RETRY);
+    }
+    /// A line was delivered. A stream that has stayed open as long as the
+    /// longest pause, and delivers, is working: a later failure starts its
+    /// pauses again. A stream that fails sooner, after one line or on an
+    /// error line, keeps doubling them.
+    pub(super) fn delivered(&mut self) {
+        if self.since.elapsed() >= LAST_RETRY {
+            self.retry = FIRST_RETRY;
+        }
     }
     /// Open the stream again at once, as after a new credential.
     pub(super) fn reopen(&mut self) {
@@ -70,6 +81,7 @@ impl Reader {
                         self.opened += 1;
                         self.lines = 0;
                         self.heard = Instant::now();
+                        self.since = self.heard;
                         return Next::Opened;
                     }
                     Err(error) => {
@@ -81,8 +93,6 @@ impl Reader {
             }
             match self.line().await {
                 Ok(Some(line)) => {
-                    // The vendor is speaking: a later failure starts its pauses again.
-                    self.retry = FIRST_RETRY;
                     self.lines += 1;
                     if line.trim_ascii().is_empty() {
                         continue;

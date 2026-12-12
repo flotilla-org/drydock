@@ -141,8 +141,10 @@ pub(super) fn spawn(
                         let observed = ObservedBy { way: ObservedWay::Feed, delivery_id: None };
                         // A line that could not be read now is lost from the
                         // stream: opening it again lists what it said.
-                        if deliver(&instance, &mut seen, &mut pushed, delivery, &observed).await.is_err() {
-                            feed.as_mut().expect("a line came from the feed").reconnect();
+                        let reader = feed.as_mut().expect("a line came from the feed");
+                        match deliver(&instance, &mut seen, &mut pushed, delivery, &observed).await {
+                            Ok(_) => reader.delivered(),
+                            Err(_) => reader.reconnect(),
                         }
                         settle(&instance, read_from);
                         continue;

@@ -835,6 +835,8 @@ const FRAMING: BinaryFraming = BinaryFraming {
             Some(Frame::Other)
         }
         Some((3, _)) => Some(Frame::End),
+        // A stream Sprites does not document, or an empty frame: the relay
+        // cannot read it, and ends, saying so.
         _ => None,
     },
 };
