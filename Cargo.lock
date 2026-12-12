@@ -649,6 +649,7 @@ dependencies = [
  "drydock-transport",
  "flate2",
  "futures",
+ "getrandom 0.3.4",
  "hegeltest",
  "http",
  "http-body-util",
@@ -678,6 +679,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "vhdx-core",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 
@@ -3329,6 +3332,15 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vhdx-core"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4c7136e2f91e025a113cebc69a67a22852f77091f630f5b8c8d9595bb985122"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "vsimd"

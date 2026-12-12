@@ -171,6 +171,49 @@ kernel = { path = "/srv/scratch/drydock/kernels/vmlinux-6.18", sha256 = "…" }
 - Platform: `linux/amd64` only, on an x86_64 host.
 - Not supported: the jailer, tap networking, aarch64, exec and file calls (they go through the agent), mounts of host storage, usage and quota.
 
+## Hyper-V (`hyperv`, Rust host, Windows x86_64)
+
+Credential: none. The module runs Linux VMs on the Windows machine drydock-host runs on, as HCS compute systems (the Host Compute Service, `computecore.dll`), as the account drydock-host runs as; no step needs elevation. Leave the instance's `credential` unset. The account must be in the `Hyper-V Administrators` group (or be an administrator), and the Hyper-V platform must be on (`Microsoft-Hyper-V` with its services; Windows 10 1809 or Windows Server 2019 and later).
+
+```toml
+[providers.beaufort-hv]
+module = "hyperv"
+image = "ubuntu@sha256:…"
+size = { cpus = 2, memory = "4GiB", disk = "20GiB" }   # disk: the data drive
+egress = "deny-all"
+
+[providers.beaufort-hv.settings]
+cache = 'D:\drydock\beaufort-hv'
+kernel = { path = 'D:\drydock\kernels\bzImage', sha256 = "…" }
+mke2fs = 'D:\drydock\bin\mke2fs.exe'
+```
+
+- drydockd and drydock-host run on Windows: drydockd serves its API on an owner-only named pipe (`\\.\pipe\drydock-<digest of the run directory>`), starts each host with `--pipe`, and the CLI and `drydock-client` reach both through rigging's local endpoint. What needs a Unix socket or OpenSSH (SSH reach, carried children, inward exposures, Unix destinations) is refused on Windows with that reason; the `local` and `ssh_host` modules are Unix only, and the Hyper-V module is Windows only.
+- `cache` and `kernel` are required, as absolute paths. `cache` holds everything the instance makes: `bases/` (one read-only VHDX per image digest), `templates/` (one empty ext4 VHDX per drive size), `vms/<id>/` (a VM's record, its three differencing drives, its compute system document, any saved state and how it last exited), `work/` (prepare's scratch) and `quarantine/`. Two instances need two caches: each cache's compute systems carry its own owner, `drydock-hv-<cache digest>`.
+- The kernel is drydock's own bzImage, built from the same tree as Firecracker's, as the kernel [README](../crates/drydock-init/kernel/README.md) says, with its `.config` beside it (`<path>.config`); configure, each boot and each restore refuse a kernel whose digest or `.config` is not the one checked, as Firecracker's do. `initrd` names an initial ramdisk; drydock's kernel needs none.
+- Other settings: `mke2fs` (default `mke2fs` on PATH; 1.47.1 or later, built with libarchive), `writable_bytes` (default 4 GiB), `vsock_port` (default 1024), `nofile` (default 2^20), `unpacked_bytes` (default 64 GiB), `poll_seconds` (default 5, how often drydockd lists VMs), and the per-operation timeouts `start_seconds` (120: create and start, a restore included), `pause_seconds` (30: a pause or a resume), `save_seconds` (300), `terminate_seconds` (60), `query_seconds` (30: properties and listing) and `connect_seconds` (10: a Hyper-V socket to the agent).
+- Readiness: `computecore.dll` must load, HCS must list this cache's compute systems for this account (access denied names the account and `Hyper-V Administrators`; a stopped `vmcompute` service says to start it), the kernel and initrd must be files, and `mke2fs` must make a small filesystem from a tar. A host without one of these is `missing_tool`, naming it.
+- State comes from HCS, never from polling: each operation answers through its completion callback, and each compute system's exit through its system callback, recorded in `vms/<id>/exit.json`. The only clocks are the timeouts above. Compute systems made through HCS are not Hyper-V Manager's VMs: `hcsdiag list` shows them, `Get-VM` does not.
+
+| Step | How |
+|---|---|
+| prepare | as Firecracker's: the image and the tools image pulled by digest, their layers applied into one tar, `mke2fs -t ext4 -d <tar>`; then that ext4 written as a dynamic VHDX (`bases/<prepared id>.vhdx`, blocks of zeros left unallocated). Once per image digest. |
+| provision | the empty ext4 template of each drive size, made once; `vms/<id>/`: `root.vhdx` (a differencing child of the base, read-only in the guest), `writable.vhdx` and `data.vhdx` (children of the templates); `HcsGrantVmAccess` on the kernel, initrd, parents, drives and directory for the compute system's id; the compute system document (schema 2.1: `LinuxKernelDirect` with the kernel command line, `StopOnReset`, the size's processors and static memory, three SCSI disks, a COM port on a named pipe, `HvSocketConfig` admitting SYSTEM and this account to the agent's port, no network adapter); then `HcsCreateComputeSystem` and `HcsStartComputeSystem` |
+| list, inspect | `vms/*/record.json`, joined with what HCS last reported of each compute system this process holds |
+| destroy | `HcsTerminateComputeSystem`, `HcsRevokeVmAccess` on the shared files, then `vms/<id>/` removed, data drive and saved state included |
+| pause | `HcsPauseComputeSystem`: the vCPUs stop, the guest's memory stays |
+| suspend | pause, `HcsSaveComputeSystem` to `vms/<id>/saved.vmrs`, then terminate. The saved state is the suspended vessel's storage and stays until resume or destroy. |
+| resume | of a paused VM, `HcsResumeComputeSystem`; of a suspended one, the compute system created again from its document with `RestoreState` naming the saved state, and started |
+| reach, relay | a relay: an `AF_HYPERV` socket to the VM's runtime id and the agent's vsock port's service GUID (`<port as 8 hex digits>-facb-11e6-bd58-64006a7986d3`), which the compute system's own `ServiceTable` admits; no registry entry, administrator or network adapter |
+
+- The guest: the kernel boots with the base as a read-only root (`/dev/sda`), the writable drive (`/dev/sdb`) and the data drive (`/dev/sdc`), with `scsi_mod.scan=sync rootwait` so the disks are there before the root mounts, and the init is drydock's, as on Firecracker. The init's reboot resets the VM, and `StopOnReset` ends the compute system; `panic=1` ends a panicked guest the same way. Its serial console is the compute system's COM1 named pipe, named in `vendor.tags.console`.
+- Egress: deny-all with no destinations only, as on Firecracker; the compute system has no network adapter, and inspect reports egress `enforced` (policy `no-network-adapter`) for a running VM, from the document drydock made it with. `transparent_proxy` capture works as on Firecracker: what the agent captures leaves through its connection with drydockd, the Hyper-V socket.
+- Every pause and every suspend resets the guest's Hyper-V sockets: drydockd treats it as a disconnect and connects again after resume.
+- Sizes: 1 to 64 whole vCPUs; static memory of at least 256 MiB in steps of 2 MiB (not overcommitted); at least 64 MiB of disk, in whole MiB, the data drive's size.
+- Exits: a graceful exit (the guest's poweroff or reset) is gone with cause `guest_powered_off`; a forced exit (someone else terminated it) is `destroyed_at_provider`; an exit for want of memory is `host_out_of_memory`; any other is `vmm_exited` with the worker's exit code or HCS's status. Inspect adds HCS's words as the reason.
+- Restarts: compute systems are made with `ShouldTerminateOnLastHandleClosed` false and outlive drydock-host. On configure the module reads `vms/`, quarantines directories it cannot place, and opens each compute system HCS lists for this cache's owner, watching it again; one with no directory is logged and left for the operator (`hcsdiag kill <id>`).
+- Platform: `linux/amd64` guests only, on an x86_64 Windows host. Not supported: Windows guests, nested virtualisation, live migration, network adapters, exec and file calls (they go through the agent), mounts of host storage, usage and quota.
+
 ## SSH host (`ssh_host`, Rust host)
 
 Credential: none. The private key drydock signs in with is a file named in the settings. One instance is one machine:

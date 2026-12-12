@@ -5,6 +5,8 @@ pub mod docker_sandboxes;
 pub mod e2b;
 #[cfg(target_os = "linux")]
 pub mod firecracker;
+/// Linux guests as Hyper-V VMs; the module itself is Windows only.
+pub mod hyperv;
 pub mod kit;
 pub use drydock_provider as module;
 /// Host-direct vessels on this machine: a Unix process tree and its scope.
@@ -18,6 +20,7 @@ pub mod sail;
 #[cfg(unix)]
 pub mod ssh_host;
 pub mod tensorlake;
+pub mod vm;
 use axum::Router;
 use drydock_client::{
     Error,

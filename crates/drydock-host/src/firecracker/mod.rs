@@ -8,7 +8,6 @@
 //! References: Firecracker's API (`src/firecracker/swagger/firecracker.yaml`),
 //! its vsock (`docs/vsock.md`) and snapshot (`docs/snapshotting/`) guides,
 //! and systemd's D-Bus API (`org.freedesktop.systemd1(5)`).
-mod image;
 mod systemd;
 
 use crate::{
@@ -19,17 +18,16 @@ use crate::{
         image::{check_prepare, content_name},
     },
     module::*,
+    vm::{self, KernelSetting, check_kernel, image},
 };
 use async_trait::async_trait;
-use drydock_init::{Bind, Config, kernel};
+use drydock_init::{Bind, Boot, Config};
 use drydock_protocol::*;
 use reqwest::Method;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
-    io::Read,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -67,16 +65,6 @@ const AGENT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbi
 const API_READY: Duration = Duration::from_secs(10);
 
 pub struct FirecrackerModule;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KernelSetting {
-    /// The guest kernel, uncompressed (`vmlinux`), with its `.config` at the
-    /// same path plus `.config`.
-    path: PathBuf,
-    /// Its SHA-256, hex.
-    sha256: String,
-}
 
 /// `cache`, `firecracker` and `kernel` have no default: they name this host's
 /// files.
@@ -127,49 +115,6 @@ fn settings_error(reason: impl std::fmt::Display) -> ProtocolError {
     refused(format!(
         "invalid Firecracker settings ({reason}); for example settings = {{ cache = \"/srv/scratch/drydock\", firecracker = \"/usr/local/bin/firecracker\", kernel = {{ path = \"/srv/kernels/vmlinux\", sha256 = \"…\" }} }}"
     ))
-}
-
-/// The kernel the settings name: its digest checked, its `.config` holding
-/// every option drydock requires built in. Its identity is its release and
-/// digest.
-async fn check_kernel(setting: &KernelSetting) -> Result<String> {
-    let config_path = PathBuf::from(format!("{}.config", setting.path.display()));
-    let config = tokio::fs::read_to_string(&config_path)
-        .await
-        .map_err(|e| refused(format!("cannot read the kernel's configuration {}: {e}", config_path.display())))?;
-    let missing = kernel::missing(&config);
-    if !missing.is_empty() {
-        return Err(refused(format!(
-            "the kernel configuration {} does not build in {}, which drydock's guest needs (crates/drydock-init/kernel/drydock.config)",
-            config_path.display(),
-            missing.join(", ")
-        )));
-    }
-    let path = setting.path.clone();
-    let digest = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
-        let mut file = std::fs::File::open(&path)?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0; 1 << 20];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                return Ok(format!("{:x}", hasher.finalize()));
-            }
-            hasher.update(&buffer[..read]);
-        }
-    })
-    .await
-    .map_err(|e| refused(format!("hashing the kernel stopped: {e}")))?
-    .map_err(|e| refused(format!("cannot read the kernel {}: {e}", setting.path.display())))?;
-    let expected = setting.sha256.trim_start_matches("sha256:").to_ascii_lowercase();
-    if digest != expected {
-        return Err(refused(format!(
-            "the kernel {} has digest sha256:{digest}, not the sha256:{expected} its settings name",
-            setting.path.display()
-        )));
-    }
-    let release = kernel::release(&config).unwrap_or("unknown release");
-    Ok(format!("{release} sha256:{digest}"))
 }
 
 #[async_trait]
@@ -521,7 +466,9 @@ impl Firecracker {
             nofile: self.settings.nofile,
             capabilities: !((1 << CAP_SYS_MODULE) | (1 << CAP_SYS_BOOT)),
         };
-        let boot_args = guest.command_line(DEVICES).map_err(|e| refused(format!("the guest's kernel command line: {e}")))?;
+        let boot_args = guest
+            .command_line(Boot::Firecracker { devices: DEVICES })
+            .map_err(|e| refused(format!("the guest's kernel command line: {e}")))?;
         // Drives after the root take vdb, vdc, … in this order.
         Ok(json!({
             "boot-source": {"kernel_image_path": self.kernel, "boot_args": boot_args},
@@ -705,30 +652,15 @@ impl Provider for Firecracker {
             .prefix("prepare-")
             .tempdir_in(self.cache.join("work"))
             .map_err(io_failure("making a work directory"))?;
-        let mut budget = self.settings.unpacked_bytes;
-        let mut layers =
-            image::pull(self.http.clone(), &r.image_digest, r.image_pull.clone(), &platform, work.path(), "base", &mut budget).await?;
-        layers.extend(image::pull(self.http.clone(), &r.tools_digest, None, &platform, work.path(), "tools", &mut budget).await?);
-        let tar = work.path().join("flat.tar");
-        let flat = tar.clone();
-        let flattened = tokio::task::spawn_blocking(move || -> std::result::Result<image::Flattened, String> {
-            let out = std::fs::File::create(&flat).map_err(|e| e.to_string())?;
-            image::flatten(&layers, &image::base_directories(), out)
-        })
-        .await
-        .map_err(|e| ProtocolError::Internal { reason: "flattening stopped".into(), provider_error: e.to_string() })?
-        .map_err(|reason| refused(format!("{} cannot be made a Firecracker base: {reason}", r.image_digest)))?;
-        for tool in [drydock_init::INIT_PATH, drydock_init::AGENT_PATH] {
-            if !flattened.files.contains(tool) {
-                return Err(refused(format!(
-                    "the tools image {} carries no {tool}; use a tools image built from this drydock revision",
-                    r.tools_digest
-                )));
-            }
-        }
-        let (bytes, inodes) = image::base_size(&flattened);
         let built = work.path().join("base.ext4");
-        image::mke2fs(&self.settings.mke2fs, &built, bytes, Some((&tar, inodes))).await?;
+        let build = vm::BaseBuild {
+            http: self.http.clone(),
+            vendor: "Firecracker",
+            mke2fs: &self.settings.mke2fs,
+            unpacked_bytes: self.settings.unpacked_bytes,
+            work: work.path(),
+        };
+        vm::build_base(build, &r, &platform, &built).await?;
         tokio::fs::rename(&built, &base).await.map_err(io_failure("storing the base"))?;
         Ok(prepared)
     }
