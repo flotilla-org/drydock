@@ -45,8 +45,8 @@ const EXIT: &str = "exit.json";
 const CAP_SYS_MODULE: u32 = 16;
 const CAP_SYS_BOOT: u32 = 22;
 const AGENT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-/// The largest VM a client Hyper-V host runs is far larger; this bounds what
-/// one request can ask of the host.
+/// The most vCPUs one request may ask for. Hyper-V allows more per VM; this
+/// bounds what one vessel can take of the host.
 const MAX_CPUS: f64 = 64.0;
 
 pub struct HyperVModule;
@@ -285,25 +285,40 @@ impl HyperV {
         }
     }
 
-    /// Takes the compute system `system` as the VM `id`'s: watches its
-    /// events and reads its runtime id, once.
-    async fn adopt(&self, id: &str, system: hcs::System, state: State) -> Result<()> {
+    /// Holds `system` as the VM `id`'s, in `state`, and watches its events.
+    /// The entry is in place before the watch begins, so an exit reported at
+    /// once finds it.
+    fn track(&self, id: &str, system: hcs::System, state: State) -> Result<Arc<hcs::System>> {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-        system.watch(&self.system_id(id), generation, self.events.clone())?;
-        let properties = system.properties(Self::seconds(self.settings.query_seconds)).await?;
-        let properties: Properties = serde_json::from_str(&properties).map_err(|_| HYPERV.incomplete("properties"))?;
-        let runtime = hvsock::parse_guid(&properties.runtime_id).ok_or_else(|| HYPERV.incomplete("properties"))?;
-        let state = match (properties.state.as_str(), state) {
-            ("Paused", _) => State::Paused,
-            ("Running", State::Starting) => State::Starting,
-            ("Running", _) => State::Running,
-            ("Stopped", _) => State::Exited(Exit { exit_type: Some("Stopped".into()), ..Exit::default() }),
-            (_, state) => state,
-        };
+        let system = Arc::new(system);
+        let unknown = windows_sys::core::GUID::from_u128(0);
         self.live
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.to_owned(), Live { system: Arc::new(system), runtime, generation, state });
+            .insert(id.to_owned(), Live { system: system.clone(), runtime: unknown, generation, state });
+        if let Err(error) = system.watch(&self.system_id(id), generation, self.events.clone()) {
+            self.live.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+            return Err(error);
+        }
+        Ok(system)
+    }
+
+    /// Reads the held VM's runtime id and state from HCS. An exit reported
+    /// meanwhile, or drydock's own ending of it, stands.
+    async fn learn(&self, id: &str, system: &hcs::System) -> Result<()> {
+        let properties = system.properties(Self::seconds(self.settings.query_seconds)).await?;
+        let properties: Properties = serde_json::from_str(&properties).map_err(|_| HYPERV.incomplete("properties"))?;
+        let runtime = hvsock::parse_guid(&properties.runtime_id).ok_or_else(|| HYPERV.incomplete("properties"))?;
+        if let Some(entry) = self.live.lock().unwrap_or_else(PoisonError::into_inner).get_mut(id) {
+            entry.runtime = runtime;
+            if matches!(entry.state, State::Starting | State::Running | State::Paused) {
+                entry.state = match properties.state.as_str() {
+                    "Paused" => State::Paused,
+                    "Stopped" => State::Exited(Exit { exit_type: Some("Stopped".into()), ..Exit::default() }),
+                    _ => State::Running,
+                };
+            }
+        }
         Ok(())
     }
 
@@ -343,7 +358,10 @@ impl HyperV {
                 continue;
             };
             let adopted = match hcs::System::open(&found.id) {
-                Ok(Some(system)) => self.adopt(id, system, State::Running).await,
+                Ok(Some(system)) => match self.track(id, system, State::Running) {
+                    Ok(system) => self.learn(id, &system).await,
+                    Err(error) => Err(error),
+                },
                 Ok(None) => Ok(()),
                 Err(error) => Err(error),
             };
@@ -488,34 +506,16 @@ impl HyperV {
         }
         let timeout = Self::seconds(self.settings.start_seconds);
         let system = hcs::System::create(&self.system_id(id), &document.to_string(), timeout).await?;
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-        system.watch(&self.system_id(id), generation, self.events.clone())?;
-        let system = Arc::new(system);
-        self.live.lock().unwrap_or_else(PoisonError::into_inner).insert(
-            id.to_owned(),
-            Live { system: system.clone(), runtime: windows_sys::core::GUID::from_u128(0), generation, state: State::Starting },
-        );
+        let system = self.track(id, system, State::Starting)?;
         let started = async {
             system.start(timeout).await?;
-            let properties = system.properties(Self::seconds(self.settings.query_seconds)).await?;
-            let properties: Properties = serde_json::from_str(&properties).map_err(|_| HYPERV.incomplete("properties"))?;
-            hvsock::parse_guid(&properties.runtime_id).ok_or_else(|| HYPERV.incomplete("properties"))
+            self.learn(id, &system).await
         };
-        match started.await {
-            Ok(runtime) => {
-                if let Some(entry) = self.live.lock().unwrap_or_else(PoisonError::into_inner).get_mut(id) {
-                    entry.runtime = runtime;
-                    if matches!(entry.state, State::Starting) {
-                        entry.state = State::Running;
-                    }
-                }
-                Ok(())
-            }
-            Err(error) => {
-                self.end(id).await;
-                Err(error)
-            }
+        if let Err(error) = started.await {
+            self.end(id).await;
+            return Err(error);
         }
+        Ok(())
     }
 
     /// Terminates the VM's compute system, if this process holds one or HCS
@@ -536,6 +536,21 @@ impl HyperV {
             tracing::debug!(%id, %error, "terminating a Hyper-V VM");
         }
         self.live.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+    }
+
+    /// Every file provision grants the VM: the shared ones, its drives and
+    /// its directory.
+    fn granted(&self, id: &str, record: &Record) -> Vec<PathBuf> {
+        let dir = self.dir(id);
+        record.shared.iter().cloned().chain([ROOT, WRITABLE, DATA].map(|name| dir.join(name))).chain([dir]).collect()
+    }
+    /// Takes back every grant provision made, as far as HCS lets it.
+    fn revoke_all(&self, id: &str, record: &Record) {
+        for path in self.granted(id, record) {
+            if let Err(error) = hcs::revoke(&self.system_id(id), &path) {
+                tracing::debug!(%id, %error, path = %path.display(), "revoking a Hyper-V VM's access");
+            }
+        }
     }
 
     /// What `refresh_readiness` checks: HCS for this account, the kernel,
@@ -711,26 +726,31 @@ impl Provider for HyperV {
             kernel: self.kernel_identity.clone(),
             shared: shared.clone(),
         };
+        // Made in `work/` and moved into `vms/` whole, record included: a
+        // directory in `vms/` is always a VM, which readopt relies on.
+        let staging = self.cache.join("work").join(&id);
         let made = async {
-            tokio::fs::create_dir(&dir).await.map_err(io_failure(format!("making {}", dir.display())))?;
-            let drives = [(base.clone(), dir.join(ROOT)), (writable_template, dir.join(WRITABLE)), (data_template, dir.join(DATA))];
-            let children = drives.clone();
-            blocking("making the VM's drives", move || children.iter().try_for_each(|(parent, child)| vhdx::differencing(parent, child)))
+            match tokio::fs::remove_dir_all(&staging).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_failure("clearing a stale staging directory")(e)),
+                _ => {}
+            }
+            tokio::fs::create_dir(&staging).await.map_err(io_failure(format!("making {}", staging.display())))?;
+            let drives = [(base.clone(), ROOT), (writable_template, WRITABLE), (data_template, DATA)]
+                .map(|(parent, name)| (parent, staging.join(name)));
+            blocking("making the VM's drives", move || drives.iter().try_for_each(|(parent, child)| vhdx::differencing(parent, child)))
                 .await?;
+            // The document names the drives where they will be, in `vms/<id>/`.
             let document = self.document(&id, size, false)?;
-            write_whole(&dir.join(DOCUMENT), serde_json::to_vec_pretty(&document).expect("document serializes")).await?;
+            write_whole(&staging.join(DOCUMENT), serde_json::to_vec_pretty(&document).expect("document serializes")).await?;
+            write_whole(&staging.join(RECORD), serde_json::to_vec(&record).expect("record serializes")).await?;
+            tokio::fs::rename(&staging, &dir).await.map_err(io_failure(format!("moving the VM into {}", dir.display())))?;
             // The worker opens the kernel, the parents and the drives, and
             // writes its saved state into the directory.
-            for path in shared.iter().chain(drives.iter().map(|(_, child)| child)).chain([&dir]) {
-                hcs::grant(&system, path)?;
-            }
-            // Written last and whole: a directory with a record is a VM.
-            write_whole(&dir.join(RECORD), serde_json::to_vec(&record).expect("record serializes")).await
+            self.granted(&id, &record).iter().try_for_each(|path| hcs::grant(&system, path))
         };
         if let Err(error) = made.await {
-            for path in &shared {
-                let _ = hcs::revoke(&system, path);
-            }
+            self.revoke_all(&id, &record);
+            let _ = tokio::fs::remove_dir_all(&staging).await;
             let _ = tokio::fs::remove_dir_all(&dir).await;
             return Err(error.into());
         }
@@ -767,11 +787,7 @@ impl Provider for HyperV {
         let _changing = self.hold(id).await;
         self.end(id).await;
         if let Ok(record) = self.record(id).await {
-            for path in &record.shared {
-                if let Err(error) = hcs::revoke(&self.system_id(id), path) {
-                    tracing::debug!(%id, %error, "revoking a Hyper-V VM's access");
-                }
-            }
+            self.revoke_all(id, &record);
         }
         match tokio::fs::remove_dir_all(self.dir(id)).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_failure(format!("removing {id}"))(e)),
@@ -823,9 +839,10 @@ impl SuspendResume for HyperV {
     async fn suspend(&self, id: &str, _: &Credentials) -> Result<ResumeToken> {
         let _changing = self.hold(id).await;
         self.find(id).await?;
-        if self.suspended(id) {
+        let running = matches!(self.live_state(id), Some((State::Running, ..)));
+        if self.suspended(id) && !running {
             // A save is whole; an earlier suspend may have failed to end the
-            // compute system after it.
+            // compute system after it, which then stayed paused.
             self.end(id).await;
             return Ok(self.token(id));
         }
@@ -835,6 +852,11 @@ impl SuspendResume for HyperV {
             _ => return Err(refused(format!("{id} is not running, so there is nothing to save"))),
         };
         let dir = self.dir(id);
+        // A marker a resume could not remove describes a state this VM has left.
+        match tokio::fs::remove_file(dir.join(SAVED_COMPLETE)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_failure("removing a stale saved state's marker")(e)),
+            _ => {}
+        }
         if was_running {
             system.pause(Self::seconds(self.settings.pause_seconds)).await?;
             self.set_state(id, State::Paused);
@@ -842,6 +864,11 @@ impl SuspendResume for HyperV {
         let options = document::save_options(&dir.join(SAVED)).to_string();
         if let Err(error) = system.save(&options, Self::seconds(self.settings.save_seconds)).await {
             // Give back the VM as it was: running if it ran, paused if paused.
+            // A save that timed out may still be running in HCS; then the
+            // resume is refused as an invalid state, the VM stays paused, and
+            // the save file, held open by the worker, outlives the removal
+            // below until destroy. No marker is written, so the VM is not
+            // reported suspended.
             if was_running {
                 match system.resume(Self::seconds(self.settings.pause_seconds)).await {
                     Ok(()) => self.set_state(id, State::Running),
@@ -883,7 +910,11 @@ impl SuspendResume for HyperV {
             }
             None if self.suspended(id) => {
                 self.boot(id, true).await?;
-                tokio::fs::remove_file(dir.join(SAVED_COMPLETE)).await.map_err(io_failure("letting go of the saved state"))?;
+                // The VM runs: resume has succeeded. A marker left behind is
+                // stale, and suspend saves afresh over it while the VM runs.
+                if let Err(error) = tokio::fs::remove_file(dir.join(SAVED_COMPLETE)).await {
+                    tracing::warn!(%id, %error, "cannot remove the restored saved state's marker");
+                }
                 if let Err(error) = tokio::fs::remove_file(dir.join(SAVED)).await {
                     // The worker may hold it open; destroy removes it with the directory.
                     tracing::debug!(%id, %error, "the restored saved state stays until destroy");

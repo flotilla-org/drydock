@@ -180,8 +180,10 @@ async fn outcome(doing: &str, timeout: Duration, call: impl FnOnce(&Api, HCS_OPE
     }
     let started = call(api, pending.operation);
     if started < 0 {
-        // A call that fails starts nothing, but the context is left to the
-        // operation rather than risk a late callback.
+        // A call that fails starts nothing. HCS does not document that a
+        // failed call never invokes the completion callback, so the context
+        // (one small box per failed call) is leaked rather than freed under
+        // a callback that might still read it.
         // SAFETY: the operation is ours to close.
         unsafe { (api.close_operation)(pending.operation) };
         return Ok((started, None));
