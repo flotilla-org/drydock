@@ -212,6 +212,9 @@ mod tests {
             assert!(reason.contains(words) && reason.contains("for example"), "{reason}");
         };
         refused(Settings::parse(&json!({"cache": root()})), "cache, kernel and builder are required");
+        let mut no_builder = minimal();
+        no_builder.as_object_mut().unwrap().remove("builder");
+        refused(Settings::parse(&no_builder), "cache, kernel and builder are required");
         refused(with("builder", json!("drydock-builder.cpio")), "must be absolute");
         refused(with("mke2fs", json!("mke2fs")), "mke2fs");
         refused(with("build_seconds", json!(0)), "build_seconds must be positive");
