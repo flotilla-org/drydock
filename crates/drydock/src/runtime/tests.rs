@@ -1334,37 +1334,40 @@ mod feed {
         assert_eq!(kinds, [EventKind::Created, EventKind::Running { granted_size: None }, EventKind::Stopped { cause: None, kept: None }]);
     }
 
-    // A line the module cannot deliver (a vendor's error line among them) is
-    // lost from the stream, so the feed is opened again, and listed after,
-    // a second later and then twice as long each time: an error line after
-    // every open does not reset the pauses, nor does a line delivered on a
-    // stream that fails within the minute. A stream that has stayed open a
-    // minute and delivers is working, and starts them again.
+    // The feed's backoff: a stream that cannot be followed is opened again,
+    // and listed after, a second later and then twice as long each time,
+    // whatever failed. A list that fails after the open leaves a gap the feed
+    // cannot fill; a line the module cannot deliver (a vendor's error line
+    // among them) is lost from the stream. A line delivered on a stream that
+    // fails within the minute does not reset the pauses; a stream that has
+    // stayed open a minute and delivers is working, and starts them again.
     #[tokio::test(start_paused = true)]
-    async fn an_undeliverable_line_opens_the_feed_again_with_growing_pauses() {
-        let (_, configured, mut h) = fed(None, true).await;
+    async fn a_feed_that_cannot_be_followed_opens_again_with_growing_pauses() {
+        let (_, configured, mut h) = fed_failing(None, true, 2).await;
         configured.unwrap();
         h.host.credential("a", Secret::new("token")).await.unwrap();
         let mut opened = vec![];
         let mut streams = vec![];
-        for n in 0..4 {
+        for n in 0..5 {
             assert_eq!(h.next().await, "open");
             opened.push(tokio::time::Instant::now());
             assert_eq!(h.next().await, "list");
             let mut stream = h.streams.recv().await.unwrap();
-            if n == 1 {
-                // Delivered, but on a stream open less than a minute.
+            // Opens 0 and 1 fail at their lists.
+            if n == 2 {
                 stream.write_all(b"{\"id\":\"x\",\"state\":\"running\"}\n").await.unwrap();
             }
-            if n == 2 {
+            if n == 3 {
                 tokio::time::sleep(std::time::Duration::from_secs(61)).await;
                 stream.write_all(b"{\"id\":\"x\",\"state\":\"running\"}\n").await.unwrap();
             }
-            stream.write_all(b"{\"error\":\"feed failed\"}\n").await.unwrap();
+            if n >= 2 {
+                stream.write_all(b"{\"error\":\"feed failed\"}\n").await.unwrap();
+            }
             streams.push(stream);
         }
         let pauses: Vec<_> = opened.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
-        assert_eq!(pauses, [1, 2, 61 + 1]);
+        assert_eq!(pauses, [1, 2, 4, 61 + 1]);
     }
 
     // A line longer than the feed may send ends the stream: it is opened
@@ -1395,26 +1398,6 @@ mod feed {
         let _first = h.streams.recv().await.unwrap();
         h.host.credential("a", Secret::new("rotated")).await.unwrap();
         assert_eq!((h.next().await, h.next().await), ("open", "list"));
-    }
-
-    // A list that fails after the feed opened leaves a gap the feed cannot
-    // fill, so the feed is opened again, and listed after, a second later
-    // and then twice as long each time, until a list succeeds.
-    #[tokio::test(start_paused = true)]
-    async fn a_failed_list_opens_the_feed_again_with_growing_pauses() {
-        let (_, configured, mut h) = fed_failing(None, true, 2).await;
-        configured.unwrap();
-        h.host.credential("a", Secret::new("token")).await.unwrap();
-        let mut opened = vec![];
-        for _ in 0..3 {
-            assert_eq!(h.next().await, "open");
-            opened.push(tokio::time::Instant::now());
-            assert_eq!(h.next().await, "list");
-        }
-        let pauses: Vec<_> = opened.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
-        assert_eq!(pauses, [1, 2]);
-        let quiet = tokio::time::timeout(std::time::Duration::from_secs(60), h.next()).await;
-        assert!(quiet.is_err(), "the feed stays open once a list succeeds: {quiet:?}");
     }
 
     // A feed's heartbeat is longer than zero, or not named.
