@@ -18,13 +18,13 @@ use drydock_protocol::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::sync::mpsc;
 
@@ -34,6 +34,9 @@ const HYPERV: Vendor = Vendor("Hyper-V");
 /// was made with and the host's command line must be one it reads.
 /// 2: made by the builder VM, with the image's extended attributes.
 const BASE_FORMAT: &str = "2";
+/// Bumped when templates are made differently, so they are made again: 2,
+/// by the builder VM.
+const TEMPLATE_FORMAT: &str = "2";
 const RECORD: &str = "record.json";
 /// The compute system document the VM was made with, read again to restore it.
 const DOCUMENT: &str = "system.json";
@@ -61,6 +64,29 @@ const CONSOLE_KEPT: usize = 1 << 20;
 
 pub struct HyperVModule;
 
+/// The builder VMs this process is running, by compute system id: a
+/// configure's sweep of left-behind builders passes over them, whichever
+/// instance runs them.
+static RUNNING_BUILDERS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// When this process first configured a Hyper-V instance: a `work` entry
+/// changed since then is this process's, in flight, and a sweep keeps it.
+static FIRST_CONFIGURED: OnceLock<SystemTime> = OnceLock::new();
+
+/// Holds a builder's id in [`RUNNING_BUILDERS`] while its run lasts,
+/// however it ends.
+struct Running(String);
+impl Running {
+    fn new(system: &str) -> Self {
+        RUNNING_BUILDERS.lock().unwrap_or_else(PoisonError::into_inner).insert(system.to_owned());
+        Self(system.to_owned())
+    }
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING_BUILDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+    }
+}
+
 #[async_trait]
 impl Module for HyperVModule {
     fn version(&self) -> &str {
@@ -70,9 +96,12 @@ impl Module for HyperVModule {
         Size { cpus: 1.0, memory_bytes: 256 * MIB, disk_bytes: Some(64 * MIB) }
     }
     async fn configure(&self, name: &str, config: &ProviderConfiguration, http: Arc<dyn HttpClient>) -> Result<Arc<dyn Provider>> {
+        FIRST_CONFIGURED.get_or_init(SystemTime::now);
         let settings = Settings::parse(&json!(config.settings))?;
         let (cache, kernel) = (settings.cache.clone().expect("parsed"), settings.kernel.clone().expect("parsed"));
         let kernel_identity = check_kernel(&kernel).await?;
+        let builder = settings.builder.as_ref().expect("parsed");
+        vm::check_digest(&builder.path, &builder.sha256).await?;
         for directory in ["bases", "templates", "vms", "work", "quarantine"] {
             std::fs::create_dir_all(cache.join(directory))
                 .map_err(|e| refused(format!("cannot make {}: {e}", cache.join(directory).display())))?;
@@ -362,6 +391,9 @@ impl HyperV {
             // A builder left by a process that ended mid-build: its disks are
             // in `work`, cleared next, and it is no environment.
             if found.id.starts_with(&self.builder_prefix()) {
+                if RUNNING_BUILDERS.lock().unwrap_or_else(PoisonError::into_inner).contains(&found.id) {
+                    continue;
+                }
                 if let Ok(Some(builder)) = hcs::System::open(&found.id)
                     && let Err(error) = builder.terminate(Self::seconds(self.settings.terminate_seconds)).await
                 {
@@ -444,7 +476,7 @@ impl HyperV {
     /// The empty ext4 filesystem of `bytes` as a VHDX, made once per size;
     /// each VM's drive of that size is a child of it.
     async fn template(&self, bytes: u64) -> Result<PathBuf> {
-        let path = self.cache.join("templates").join(format!("ext4-{bytes}.vhdx"));
+        let path = self.cache.join("templates").join(format!("ext4-{TEMPLATE_FORMAT}-{bytes}.vhdx"));
         let _building = self.hold(&format!("template-{bytes}")).await;
         if path.exists() {
             return Ok(path);
@@ -465,6 +497,10 @@ impl HyperV {
     /// removed. Answers the builder's console.
     async fn build_ext4(&self, work: &Path, target: &Path, bytes: u64, tar: Option<(&Path, u64)>) -> Result<String> {
         self.kernel_unchanged().await?;
+        // The builder makes every base: it must still be the file pinned.
+        let pinned = self.settings.builder.as_ref().expect("parse requires a builder");
+        vm::check_digest(&pinned.path, &pinned.sha256).await?;
+        let builder = pinned.path.as_path();
         let (to, size) = (target.to_owned(), bytes);
         blocking("making the builder's target disk", move || vhdx::empty(&to, size)).await?;
         let tar_disk = match tar {
@@ -486,8 +522,6 @@ impl HyperV {
         let system = format!("{}{}", self.builder_prefix(), suffix.iter().map(|b| format!("{b:02x}")).collect::<String>());
         let console = console_pipe(&system);
         let command_line = drydock_init::builder::Job { inodes: tar.map(|(_, inodes)| inodes) }.command_line();
-        let account = rigging_process::current_user_sid().map_err(io_failure("reading this account's SID"))?;
-        let builder = self.settings.builder.as_deref().expect("parse requires a builder");
         let mut drives = vec![document::Drive { path: target, read_only: false }];
         drives.extend(tar_disk.as_deref().map(|path| document::Drive { path, read_only: true }));
         let vm = document::Vm {
@@ -498,8 +532,7 @@ impl HyperV {
             cpus: BUILDER_CPUS,
             memory_mib: BUILDER_MEMORY_MIB,
             drives,
-            vsock_port: self.settings.vsock_port,
-            account: &account,
+            agent: None,
             console: &console,
             restore: None,
             // Ended by HCS when this process lets go of it, however it does.
@@ -507,6 +540,7 @@ impl HyperV {
         };
         let document = vm.document().to_string();
         let granted: Vec<&Path> = [self.kernel.as_path(), builder, target].into_iter().chain(tar_disk.as_deref()).collect();
+        let _running = Running::new(&system);
         let ran = match granted.iter().try_for_each(|path| hcs::grant(&system, path)) {
             Ok(()) => self.run_builder(&system, &document, &console).await,
             Err(error) => Err(BuildFailure::new(BuildStep::Boot, format!("granting the builder its files: {error}"), "")),
@@ -529,6 +563,13 @@ impl HyperV {
         use tokio::net::windows::named_pipe::ClientOptions;
         let kept = Arc::new(Mutex::new(String::new()));
         let printed = || kept.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // Aborted once the builder is ended, should its pipe not close.
+        let reading: Mutex<Option<tokio::task::AbortHandle>> = Mutex::new(None);
+        let spawn_reader = |pipe| {
+            let task = tokio::spawn(read_console(pipe, kept.clone()));
+            *reading.lock().unwrap_or_else(PoisonError::into_inner) = Some(task.abort_handle());
+            task
+        };
         let start = Self::seconds(self.settings.start_seconds);
         let run = async {
             let boot =
@@ -538,11 +579,11 @@ impl HyperV {
             handle.watch(system, 0, events).map_err(|e| boot("watching the builder VM", &e))?;
             // The worker serves COM1's pipe from creation, so all the guest
             // prints is read; it is opened again after start only if not.
-            let mut reader = ClientOptions::new().open(console).ok().map(|pipe| tokio::spawn(read_console(pipe, kept.clone())));
+            let mut reader = ClientOptions::new().open(console).ok().map(spawn_reader);
             handle.start(start).await.map_err(|e| boot("starting the builder VM", &e))?;
             if reader.is_none() {
                 let pipe = ClientOptions::new().open(console).map_err(|e| boot(&format!("opening its console {console}"), &e))?;
-                reader = Some(tokio::spawn(read_console(pipe, kept.clone())));
+                reader = Some(spawn_reader(pipe));
             }
             let exit = loop {
                 match exits.recv().await {
@@ -565,6 +606,9 @@ impl HyperV {
         {
             // Already stopped, or gone with its last handle.
             tracing::debug!(%system, %error, "terminating a builder VM");
+        }
+        if let Some(reader) = reading.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            reader.abort();
         }
         match ran {
             Ok(Ok((_handle, exit))) => host::judge(&printed(), Some(&exit)).map(|()| printed()),
@@ -597,12 +641,21 @@ impl HyperV {
         Ok(())
     }
 
-    /// Empties `work`: what is there was left by a process that ended
-    /// mid-build or mid-provision, and builders it ran are ended already.
+    /// Clears `work` of what a process that ended mid-build or
+    /// mid-provision left; the builders it ran are ended already. An entry
+    /// changed since this process first configured an instance is in flight
+    /// here, as after a reconfigure, and stays. A cache belongs to one
+    /// drydock-host at a time (its compute systems' owner is the cache's), so
+    /// no other process's work is here.
     async fn clear_work(&self) {
         let Ok(mut entries) = tokio::fs::read_dir(self.cache.join("work")).await else { return };
+        let since = *FIRST_CONFIGURED.get_or_init(SystemTime::now);
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
+            match entry.metadata().await.and_then(|m| m.modified()) {
+                Ok(changed) if changed < since => {}
+                _ => continue,
+            }
             let removed = match entry.file_type().await {
                 Ok(kind) if kind.is_dir() => tokio::fs::remove_dir_all(&path).await,
                 _ => tokio::fs::remove_file(&path).await,
@@ -647,8 +700,7 @@ impl HyperV {
                 document::Drive { path: &writable, read_only: false },
                 document::Drive { path: &data, read_only: false },
             ],
-            vsock_port: self.settings.vsock_port,
-            account: &account,
+            agent: Some(document::AgentService { port: self.settings.vsock_port, account: &account }),
             console: &console,
             restore: restore.then(|| dir.join(SAVED)),
             // The VM outlives drydock-host: a restart finds it again.
@@ -731,7 +783,7 @@ impl HyperV {
         if let Some(reason) = host::refusal(loaded.as_ref().map(drop).map_err(String::as_str), listed, &account) {
             return Err(reason);
         }
-        for file in std::iter::once(&self.kernel).chain(&self.settings.builder).chain(&self.settings.initrd) {
+        for file in std::iter::once(&self.kernel).chain(self.settings.builder.as_ref().map(|b| &b.path)).chain(&self.settings.initrd) {
             if !file.is_file() {
                 return Err(format!("{} is not a file", file.display()));
             }

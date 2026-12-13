@@ -27,6 +27,41 @@ pub struct KernelSetting {
     pub sha256: String,
 }
 
+/// A file a module's settings name by path and SHA-256 digest.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedFile {
+    pub path: PathBuf,
+    /// Its SHA-256, hex.
+    pub sha256: String,
+}
+
+/// Refuses `path` unless its SHA-256 is `expected` (hex, `sha256:` allowed),
+/// naming both; answers the digest.
+pub async fn check_digest(path: &Path, expected: &str) -> Result<String> {
+    let file = path.to_owned();
+    let digest = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        let mut file = std::fs::File::open(&file)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 1 << 20];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(format!("{:x}", hasher.finalize()));
+            }
+            hasher.update(&buffer[..read]);
+        }
+    })
+    .await
+    .map_err(|e| refused(format!("hashing {} stopped: {e}", path.display())))?
+    .map_err(|e| refused(format!("cannot read {}: {e}", path.display())))?;
+    let expected = expected.trim_start_matches("sha256:").to_ascii_lowercase();
+    if digest != expected {
+        return Err(refused(format!("{} has digest sha256:{digest}, not the sha256:{expected} its settings name", path.display())));
+    }
+    Ok(digest)
+}
+
 /// The kernel the settings name: its digest checked, its `.config` holding
 /// every option drydock requires built in. Its identity is its release and
 /// digest.
@@ -43,29 +78,7 @@ pub async fn check_kernel(setting: &KernelSetting) -> Result<String> {
             missing.join(", ")
         )));
     }
-    let path = setting.path.clone();
-    let digest = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
-        let mut file = std::fs::File::open(&path)?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0; 1 << 20];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                return Ok(format!("{:x}", hasher.finalize()));
-            }
-            hasher.update(&buffer[..read]);
-        }
-    })
-    .await
-    .map_err(|e| refused(format!("hashing the kernel stopped: {e}")))?
-    .map_err(|e| refused(format!("cannot read the kernel {}: {e}", setting.path.display())))?;
-    let expected = setting.sha256.trim_start_matches("sha256:").to_ascii_lowercase();
-    if digest != expected {
-        return Err(refused(format!(
-            "the kernel {} has digest sha256:{digest}, not the sha256:{expected} its settings name",
-            setting.path.display()
-        )));
-    }
+    let digest = check_digest(&setting.path, &setting.sha256).await?;
     let release = kernel::release(&config).unwrap_or("unknown release");
     Ok(format!("{release} sha256:{digest}"))
 }

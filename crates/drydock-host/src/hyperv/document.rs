@@ -21,6 +21,12 @@ pub struct Drive<'a> {
     pub read_only: bool,
 }
 
+/// The agent's vsock port, and the account allowed to reach it, as a SID.
+pub struct AgentService<'a> {
+    pub port: u32,
+    pub account: &'a str,
+}
+
 /// One VM, as its document states it.
 pub struct Vm<'a> {
     /// Names every compute system of this provider instance, for listing.
@@ -33,9 +39,9 @@ pub struct Vm<'a> {
     /// In LUN order: a vessel's read-only root, writable drive and data
     /// drive; a builder's target and its tar.
     pub drives: Vec<Drive<'a>>,
-    pub vsock_port: u32,
-    /// The account allowed to reach the agent's service, as a SID.
-    pub account: &'a str,
+    /// The agent's service, which only it admits; a builder has none, and
+    /// its guest is reachable on no Hyper-V socket.
+    pub agent: Option<AgentService<'a>>,
     /// The named pipe behind COM1.
     pub console: &'a str,
     /// A saved state to restore instead of booting.
@@ -64,7 +70,15 @@ impl Vm<'_> {
         // Everyone is refused every service but the agent's, which only this
         // account (and the system) may bind or connect to.
         let refused = "D:P(D;;FA;;;WD)";
-        let allowed = format!("D:P(A;;FA;;;SY)(A;;FA;;;{})", self.account);
+        let mut sockets = json!({"DefaultBindSecurityDescriptor": refused, "DefaultConnectSecurityDescriptor": refused});
+        if let Some(agent) = &self.agent {
+            let allowed = format!("D:P(A;;FA;;;SY)(A;;FA;;;{})", agent.account);
+            sockets["ServiceTable"] = json!({vsock_service(agent.port): {
+                "BindSecurityDescriptor": allowed,
+                "ConnectSecurityDescriptor": allowed,
+                "AllowWildcardBinds": true,
+            }});
+        }
         let mut vm = json!({
             // A guest reset (its init's reboot, or a panic) ends the VM.
             "StopOnReset": true,
@@ -73,15 +87,7 @@ impl Vm<'_> {
             "ComputeTopology": {"Memory": {"SizeInMB": self.memory_mib, "AllowOvercommit": false}, "Processor": {"Count": self.cpus}},
             "Devices": {
                 "Scsi": {"0": {"Attachments": attachments}},
-                "HvSocket": {"HvSocketConfig": {
-                    "DefaultBindSecurityDescriptor": refused,
-                    "DefaultConnectSecurityDescriptor": refused,
-                    "ServiceTable": {vsock_service(self.vsock_port): {
-                        "BindSecurityDescriptor": allowed,
-                        "ConnectSecurityDescriptor": allowed,
-                        "AllowWildcardBinds": true,
-                    }},
-                }},
+                "HvSocket": {"HvSocketConfig": sockets},
                 "ComPorts": {"0": {"NamedPipe": self.console}},
             },
         });

@@ -37,7 +37,7 @@ pub use provider::HyperVModule;
 use crate::{
     kit::{GIB, MIB},
     module::*,
-    vm::KernelSetting,
+    vm::{KernelSetting, PinnedFile},
 };
 use drydock_protocol::*;
 use serde::Deserialize;
@@ -54,9 +54,9 @@ pub struct Settings {
     /// An initial ramdisk, when the kernel wants one; drydock's needs none.
     pub initrd: Option<PathBuf>,
     /// The builder VM's initramfs (`crates/drydock-init/builder`), with
-    /// Linux's mke2fs: bases and empty drives are made in a short-lived VM
-    /// booting the kernel with it.
-    pub builder: Option<PathBuf>,
+    /// Linux's mke2fs, by path and digest: bases and empty drives are made in
+    /// a short-lived VM booting the kernel with it.
+    pub builder: Option<PinnedFile>,
     /// How often drydockd lists VMs.
     pub poll_seconds: u64,
     /// The agent's vsock port in the guest, and so its Hyper-V service.
@@ -114,7 +114,7 @@ impl Default for Settings {
 
 fn settings_error(reason: impl std::fmt::Display) -> ProtocolError {
     refused(format!(
-        "invalid Hyper-V settings ({reason}); for example settings = {{ cache = 'D:\\drydock', kernel = {{ path = 'D:\\kernels\\bzImage', sha256 = \"…\" }}, builder = 'D:\\kernels\\drydock-builder.cpio' }}"
+        "invalid Hyper-V settings ({reason}); for example settings = {{ cache = 'D:\\drydock', kernel = {{ path = 'D:\\kernels\\bzImage', sha256 = \"…\" }}, builder = {{ path = 'D:\\kernels\\drydock-builder.cpio', sha256 = \"…\" }} }}"
     ))
 }
 
@@ -126,7 +126,7 @@ impl Settings {
         let (Some(cache), Some(kernel), Some(builder)) = (&parsed.cache, &parsed.kernel, &parsed.builder) else {
             return Err(settings_error("cache, kernel and builder are required"));
         };
-        if ![cache, &kernel.path, builder].into_iter().chain(&parsed.initrd).all(|p| p.is_absolute()) {
+        if ![cache, &kernel.path, &builder.path].into_iter().chain(&parsed.initrd).all(|p| p.is_absolute()) {
             return Err(settings_error("cache, the kernel's path, builder and initrd must be absolute"));
         }
         let positive = [
@@ -185,9 +185,12 @@ mod tests {
     fn root() -> &'static str {
         if cfg!(windows) { "C:\\drydock" } else { "/srv/drydock" }
     }
+    fn file_path() -> String {
+        format!("{}{}drydock-builder.cpio", root(), std::path::MAIN_SEPARATOR)
+    }
     fn minimal() -> serde_json::Value {
         let file = |name: &str| format!("{}{}{name}", root(), std::path::MAIN_SEPARATOR);
-        json!({"cache": root(), "kernel": {"path": file("bzImage"), "sha256": "ab"}, "builder": file("drydock-builder.cpio")})
+        json!({"cache": root(), "kernel": {"path": file("bzImage"), "sha256": "ab"}, "builder": {"path": file("drydock-builder.cpio"), "sha256": "cd"}})
     }
 
     // An instance needs its cache, kernel and builder, given as absolute paths, and
@@ -215,7 +218,8 @@ mod tests {
         let mut no_builder = minimal();
         no_builder.as_object_mut().unwrap().remove("builder");
         refused(Settings::parse(&no_builder), "cache, kernel and builder are required");
-        refused(with("builder", json!("drydock-builder.cpio")), "must be absolute");
+        refused(with("builder", json!({"path": "drydock-builder.cpio", "sha256": "cd"})), "must be absolute");
+        refused(with("builder", json!(file_path())), "builder");
         refused(with("mke2fs", json!("mke2fs")), "mke2fs");
         refused(with("build_seconds", json!(0)), "build_seconds must be positive");
         refused(with("vcpus", json!(2)), "vcpus");
