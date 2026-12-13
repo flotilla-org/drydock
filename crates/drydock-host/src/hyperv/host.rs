@@ -1,7 +1,8 @@
-//! What HCS's answers mean to drydock: the reason a host is refused, and the
-//! protocol error a failed call is. Pure, so the words are the same on every
-//! host the module is built for.
-use drydock_protocol::ProtocolError;
+//! What HCS's answers mean to drydock: the reason a host is refused, the
+//! protocol error a failed call is, and the cause of a compute system's exit.
+//! Pure, so the words are the same on every host the module is built for.
+use drydock_protocol::{GoneCause, ProtocolError};
+use serde::{Deserialize, Serialize};
 
 /// HRESULTs HCS answers with (`winerror.h`).
 pub mod hresult {
@@ -87,9 +88,80 @@ pub fn failure(doing: &str, hr: i32, detail: Option<&str>) -> ProtocolError {
     }
 }
 
+/// HCS's exit status of a compute system (`SystemExitStatus`), as its
+/// SystemExited event carries it and `exit.json` keeps it. The shapes below
+/// were confirmed on a Windows Hyper-V host in the operator's live run of
+/// 2026-12-13.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Exit {
+    #[serde(rename = "Status", default)]
+    pub status: i32,
+    #[serde(rename = "ExitType", default)]
+    pub exit_type: Option<String>,
+    /// Who ended it and how: `SystemExit`, `WorkerExit` and `GuestCrash`
+    /// entries, each with its `Detail` and `Initiator`.
+    #[serde(rename = "Attribution", default)]
+    pub attribution: Vec<serde_json::Value>,
+}
+impl Exit {
+    /// `GracefulExit` is the guest's own shutdown or reset (the worker stops
+    /// on reset): guest_powered_off. `ForcedExit` is a client's terminate,
+    /// `hcsdiag kill` included: destroyed_at_provider. Memory the host lacked
+    /// is host_out_of_memory. Anything else, a guest crash's `UnexpectedExit`
+    /// among them, is vmm_exited with HCS's status as its code.
+    pub fn cause(&self) -> GoneCause {
+        use hresult::{E_OUTOFMEMORY, ERROR_NOT_ENOUGH_MEMORY};
+        match (self.status, self.exit_type.as_deref()) {
+            (E_OUTOFMEMORY | ERROR_NOT_ENOUGH_MEMORY, _) => GoneCause::HostOutOfMemory,
+            (_, Some("GracefulExit")) => GoneCause::GuestPoweredOff,
+            (_, Some("ForcedExit")) => GoneCause::DestroyedAtProvider,
+            _ => GoneCause::VmmExited { code: self.status },
+        }
+    }
+    /// The exit in words: its type, who began it and how, and HCS's status.
+    pub fn words(&self) -> String {
+        let begun = self.attribution.iter().find_map(|entry| {
+            let system = &entry["SystemExit"];
+            Some(format!("{} by {}", system["Detail"].as_str()?, system["Initiator"].as_str()?))
+        });
+        let kind = self.exit_type.as_deref().unwrap_or("exited");
+        match begun {
+            Some(begun) => format!("{kind} ({begun}): {}", describe(self.status)),
+            None => format!("{kind}: {}", describe(self.status)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Each exit HCS reports reads as its typed cause, with its words: the
+    // three documents are as the operator's live run of 2026-12-13 reported
+    // them (a guest shutdown, `hcsdiag kill`, and a guest panic by sysrq c).
+    #[test]
+    fn exits_read_as_their_causes() {
+        let exit = |document: serde_json::Value| serde_json::from_value::<Exit>(document).unwrap();
+        let shutdown = exit(serde_json::json!({"Status": 0, "ExitType": "GracefulExit", "Attribution": [
+            {"SystemExit": {"Detail": "Shutdown", "Initiator": "GuestOS"}},
+            {"WorkerExit": {"Detail": "Reset", "Initiator": "GuestOS", "Type": "StoppedOnReset"}}]}));
+        assert_eq!(shutdown.cause(), GoneCause::GuestPoweredOff);
+        assert!(shutdown.words().starts_with("GracefulExit (Shutdown by GuestOS)"), "{}", shutdown.words());
+        let killed = exit(serde_json::json!({"Status": 0, "ExitType": "ForcedExit", "Attribution": [
+            {"SystemExit": {"Detail": "Terminate", "Initiator": "Client"}}]}));
+        assert_eq!(killed.cause(), GoneCause::DestroyedAtProvider);
+        assert!(killed.words().starts_with("ForcedExit (Terminate by Client)"), "{}", killed.words());
+        let panicked = exit(serde_json::json!({"Status": -1070137082, "ExitType": "UnexpectedExit", "Attribution": [
+            {"SystemExit": {"Detail": "UnexpectedExit", "Initiator": "GuestOS"}},
+            {"WorkerExit": {"Detail": "GuestCrash"}},
+            {"GuestCrash": {"CrashParameters": [0, 0, 0, 0, 0]}}]}));
+        assert_eq!(panicked.cause(), GoneCause::VmmExited { code: -1070137082 });
+        assert!(panicked.words().contains("0xc0370106"), "{}", panicked.words());
+        let starved = Exit { status: hresult::E_OUTOFMEMORY, exit_type: Some("UnexpectedExit".into()), ..Exit::default() };
+        assert_eq!(starved.cause(), GoneCause::HostOutOfMemory);
+        // An event with no document still reads, as an exit of unknown kind.
+        assert_eq!(exit(serde_json::json!({})).cause(), GoneCause::VmmExited { code: 0 });
+    }
 
     // A host is refused, with what to do, when computecore.dll is missing,
     // when HCS refuses the account, when Hyper-V is not installed, or when

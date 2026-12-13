@@ -43,7 +43,10 @@ sha256sum "$KERNELS/bzImage"
 The fragment's Hyper-V section (VMBus, its SCSI disks, Hyper-V sockets, the
 integration services and the 8250 serial console) is part of what a
 Firecracker kernel is checked against too, so a Firecracker kernel built
-before that section was added must be built again.
+before that section was added must be built again. With both vsock
+transports built in, Linux takes only the first to register, which is
+virtio's; the Hyper-V module's kernel command line therefore carries
+`initcall_blacklist=virtio_vsock_init`, so hv_sock registers instead.
 
 `merge_config.sh -m` does not report an option that `make olddefconfig` then
 drops, as it does a child whose parent the base turns off. Check the result

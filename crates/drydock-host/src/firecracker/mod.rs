@@ -154,6 +154,7 @@ impl Module for FirecrackerModule {
                 .create(cache.join(directory))
                 .map_err(|e| refused(format!("cannot make {}: {e}", cache.join(directory).display())))?;
         }
+        image::clear_probes(&cache.join("work"));
         let provider = Firecracker {
             name: name.to_owned(),
             units: format!("drydock-fc-{}", &kit::digest(&cache.to_string_lossy())[..8]),

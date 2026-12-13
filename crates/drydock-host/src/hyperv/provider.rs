@@ -1,5 +1,9 @@
 //! The module and provider over HCS (see the module's own documentation).
-use super::{Settings, document, hcs, host, hvsock, vhdx};
+use super::{
+    Settings, document, hcs,
+    host::{self, Exit},
+    hvsock, vhdx,
+};
 use crate::{
     kit::{
         self, MIB, Vendor,
@@ -67,6 +71,7 @@ impl Module for HyperVModule {
             std::fs::create_dir_all(cache.join(directory))
                 .map_err(|e| refused(format!("cannot make {}: {e}", cache.join(directory).display())))?;
         }
+        image::clear_probes(&cache.join("work"));
         let (events, received) = mpsc::unbounded_channel();
         let provider = Arc::new(HyperV {
             name: name.to_owned(),
@@ -117,35 +122,6 @@ enum State {
     Ending,
     /// HCS reported its exit.
     Exited(Exit),
-}
-
-/// HCS's exit status of a compute system (`SystemExitStatus`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Exit {
-    #[serde(rename = "Status", default)]
-    status: i32,
-    #[serde(rename = "ExitType", default)]
-    exit_type: Option<String>,
-    #[serde(rename = "Attribution", default)]
-    attribution: Vec<serde_json::Value>,
-}
-impl Exit {
-    /// The guest's own poweroff or reset is a graceful exit; one forced by
-    /// someone else is the provider's destruction; the worker's crash is a
-    /// VMM exit with its code; memory the host lacked is out of memory.
-    fn cause(&self) -> GoneCause {
-        use host::hresult::{E_OUTOFMEMORY, ERROR_NOT_ENOUGH_MEMORY};
-        let worker = self.attribution.iter().find_map(|a| a["WorkerExit"]["ExitCode"].as_i64());
-        match (self.status, self.exit_type.as_deref()) {
-            (E_OUTOFMEMORY | ERROR_NOT_ENOUGH_MEMORY, _) => GoneCause::HostOutOfMemory,
-            (_, Some("GracefulExit")) => GoneCause::GuestPoweredOff,
-            (_, Some("ForcedExit")) => GoneCause::DestroyedAtProvider,
-            _ => GoneCause::VmmExited { code: worker.map_or(self.status, |c| c as i32) },
-        }
-    }
-    fn words(&self) -> String {
-        format!("{}: {}", self.exit_type.as_deref().unwrap_or("exited"), host::describe(self.status))
-    }
 }
 
 /// The basic properties HCS states of a compute system.

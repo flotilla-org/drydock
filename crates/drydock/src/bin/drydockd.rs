@@ -39,6 +39,9 @@ async fn run() -> Result<(), String> {
     // Held from before the hosts start; the server's own lock on `<socket>.lock` is taken only at bind.
     let _lock = local::lock(&local::socket_lock_path(&socket, local::DAEMON_LOCK))?;
     _lock.try_lock().map_err(|_| "another daemon owns this socket")?;
+    // Before any host starts, so each one joins the job and ends with drydockd.
+    #[cfg(windows)]
+    local::children_end_with_this_process().map_err(|e| format!("cannot tie drydockd's hosts to its lifetime: {e}"))?;
     let mut options = if args.external_host.is_empty() { HostOption::installed().await? } else { Vec::new() };
     for (i, path) in args.external_host.into_iter().enumerate() {
         options.push(HostOption {
