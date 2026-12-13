@@ -209,7 +209,8 @@ impl Drop for Pending {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 if done.await.is_ok() {
-                    // SAFETY: the callback has run: it sent before returning.
+                    // SAFETY: the callback sent, so it had taken the sender,
+                    // after which it touches the context no more.
                     unsafe { late.close() };
                 }
             });

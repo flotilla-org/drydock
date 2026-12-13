@@ -344,6 +344,8 @@ pub mod builder {
     /// `inodes` inodes when given (`-` is standard input). The Firecracker
     /// module runs them on the host and the builder in the guest. The root is
     /// root's: mke2fs would otherwise give it to the user running it.
+    /// Changing them changes what bases and templates hold: bump the Hyper-V
+    /// module's `BASE_FORMAT` and `TEMPLATE_FORMAT`, which key its caches.
     pub fn mke2fs_arguments(target: &str, tar: Option<(&str, u64)>) -> Vec<String> {
         let mut arguments: Vec<String> = ["-q", "-F", "-t", "ext4", "-b", "4096", "-E", "root_owner=0:0"].map(String::from).into();
         if let Some((tar, inodes)) = tar {
