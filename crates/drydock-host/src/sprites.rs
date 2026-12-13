@@ -14,11 +14,12 @@
 //! label finds the first Sprite. Two creates of one name sent together both
 //! answer 201 (measured live on 2026-12-12), so a create's answer does not
 //! say which call made the Sprite, and the module declares no exclusive
-//! label: drydockd holds one provision of a label at a time. Sprites' labels take only a few characters (see
-//! [`label`]), so the module keeps `flotilla.label:<label>`, and on a shared
-//! account `drydock.provider:<instance>`, each value encoded, among them, and
-//! reads them back as tags. Sprites' list ignores a label
-//! filter, so drydockd filters by tag; its changefeed honours one.
+//! label: drydockd holds one provision of a label at a time.
+//! Sprites' labels take only a few characters (see [`label`]), so the
+//! module keeps `flotilla.label:<label>`, and on a shared account
+//! `drydock.provider:<instance>`, each value encoded, among them, and reads
+//! them back as tags. Sprites' list ignores a label filter, so drydockd
+//! filters by tag; its changefeed honours one.
 use crate::{
     kit::{
         self, GIB, LABEL_TAG, StateTable, Vendor,
@@ -403,15 +404,19 @@ fn limits(size: &Size) -> Result<Value> {
 /// The longest label Sprites takes.
 const LABEL_BYTES: usize = 128;
 
-/// A tag as a Sprite label: `key:value`, the value encoded. Sprites refuses a
-/// label unless it starts with a letter or digit, then has only letters,
-/// digits, `_`, `.`, `:` and `-`, at most 128 bytes ("labels.0 has invalid
-/// format"). That rule was observed live on 2026-12-12; Sprites' reference
-/// does not give it. A value is arbitrary text, so it is encoded reversibly
-/// ([`encode`]). One that does not fit is refused, not cut or split: a tag
+/// A tag as a Sprite label: `key:value`, the value in the shared label form
+/// ([`kit::labels`]). Sprites refuses a label unless it starts with a letter
+/// or digit, then has only letters, digits, `_`, `.`, `:` and `-`, at most
+/// 128 bytes ("labels.0 has invalid format"). That rule was observed live on
+/// 2026-12-12; Sprites' reference does not give it. The encoded value and
+/// `:` keep to its characters; the first character and the length are
+/// checked here. One that does not fit is refused, not cut or split: a tag
 /// must read back as it was written, and one label is one tag.
 fn label(key: &str, value: &str) -> Result<String> {
-    let label = format!("{key}:{}", encode(value));
+    let label = format!("{key}:{}", kit::labels::encode(value));
+    if !label.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return Err(refused(format!("Sprites' labels start with a letter or digit, and {key} does not")));
+    }
     if label.len() > LABEL_BYTES {
         return Err(refused(format!(
             "Sprites' labels are at most {LABEL_BYTES} bytes, and {key} {value:?} takes {} as one: letters, digits, `.` and `-` take a byte each, any other byte three",
@@ -419,53 +424,6 @@ fn label(key: &str, value: &str) -> Result<String> {
         )));
     }
     Ok(label)
-}
-
-/// `value` in characters Sprites' labels take: letters, digits, `.` and `-`
-/// as they are, and every other byte of its UTF-8 (`_` included) as `_`
-/// and two lowercase hex digits.
-fn encode(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if plain(byte) {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("_{byte:02x}"));
-        }
-    }
-    encoded
-}
-
-/// The value [`encode`] made, or none when `encoded` is not exactly what
-/// it would make of some text: a label this module did not write.
-fn decode(encoded: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(encoded.len());
-    let mut rest = encoded.as_bytes();
-    while let Some((&first, tail)) = rest.split_first() {
-        if plain(first) {
-            bytes.push(first);
-            rest = tail;
-            continue;
-        }
-        let (&[b'_', high, low], tail) = rest.split_first_chunk::<3>()? else { return None };
-        let hex = |d: u8| match d {
-            b'0'..=b'9' => Some(d - b'0'),
-            b'a'..=b'f' => Some(d - b'a' + 10),
-            _ => None,
-        };
-        let byte = hex(high)? << 4 | hex(low)?;
-        if plain(byte) {
-            return None;
-        }
-        bytes.push(byte);
-        rest = tail;
-    }
-    String::from_utf8(bytes).ok().filter(|value| !value.is_empty())
-}
-
-/// A byte a Sprite label carries as itself.
-fn plain(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-'
 }
 
 impl Sprites {
@@ -500,7 +458,7 @@ impl Sprites {
         let found: Vec<&str> = v.labels.iter().filter_map(|l| l.strip_prefix(&prefix)).collect();
         let (label, ours) = match found[..] {
             [] => (None, true),
-            [one] => decode(one).map_or((None, false), |label| (Some(label), true)),
+            [one] => kit::labels::decode(one).map_or((None, false), |label| (Some(label), true)),
             _ => (None, false),
         };
         let owner = self.owner_label();
@@ -544,37 +502,14 @@ impl Sprites {
         self.environment(sprite, Some(policy))
     }
     /// A launch's steps after its create: the rules, when asked for, then
-    /// the start. Sprites answers 409 to a call on a Sprite that another
-    /// operation is changing (`network_policy_update_in_progress` for its
-    /// rules, seen live on 2026-12-12; "another operation in progress", its
-    /// documentation says): that is another provision of the label, doing
-    /// the same steps, which starts the Sprite. This one then reports it
-    /// starting, and drydockd's wait for it to run is the wait; the module
-    /// does not retry. One drydockd holds one provision of a label at a
-    /// time, so this covers provisions from drydockds sharing an account.
+    /// the start.
     async fn launch(&self, name: &str, rules: Option<&[Value]>, c: &Credentials) -> Result<Environment> {
         if let Some(rules) = rules {
             let url = self.sprite_url(name, &["policy", "network"])?;
-            match self.api.call::<Value>(Method::POST, url, Body::json(&json!({"rules": rules}))?, c).await {
-                Ok(_) => {}
-                Err(ProtocolError::Conflict { .. }) => return self.starting(name, c).await,
-                Err(error) => return Err(error),
-            }
+            self.api.call::<Value>(Method::POST, url, Body::json(&json!({"rules": rules}))?, c).await?;
         }
-        match self.start(name, c).await {
-            Ok(()) => self.read(name, c).await,
-            Err(ProtocolError::Conflict { .. }) => self.starting(name, c).await,
-            Err(error) => Err(error),
-        }
-    }
-    /// The Sprite another provision of its label is launching: starting,
-    /// until it runs.
-    async fn starting(&self, name: &str, c: &Credentials) -> Result<Environment> {
-        let mut row = self.read(name, c).await?;
-        if row.state != Observation::Running {
-            row.state = kit::starting();
-        }
-        Ok(row)
+        self.start(name, c).await?;
+        self.read(name, c).await
     }
     /// Start a Sprite, to the stream's last line.
     async fn start(&self, name: &str, c: &Credentials) -> Result<()> {
@@ -874,15 +809,10 @@ impl Sprites {
     /// The Sprite already named for a label, as Sprites holds it.
     ///
     /// One that has never started (Sprites leaves `last_start` on every
-    /// start) is another provision's launch, in flight or cut short. This
-    /// provision does its remaining steps too, as [`Sprites::launch`] does
-    /// them, so provisions of a label from drydockds sharing an account
-    /// converge on the one Sprite, and one cut short before its rules is
-    /// never started without them. Two such provisions may both put the
-    /// rules on: Sprites' rules call replaces the policy whole ("changing one
-    /// set for another applies in place"), so the same rules twice are the
-    /// same policy, and one sent while the other is in flight is Sprites'
-    /// 409, which [`Sprites::launch`] reads as the other doing the step.
+    /// start) is a provision cut short after its create, by a crash for one.
+    /// This provision does its remaining steps, as [`Sprites::launch`] does
+    /// them: the rules, when asked for and not yet on, then the start. So
+    /// one cut short before its rules is never started without them.
     ///
     /// A Sprite with rules where none were asked for is not the one asked
     /// for. Nor is one that has started without the rules asked for: exec
@@ -1137,15 +1067,7 @@ mod tests {
         let value = "Crew/vessel 1 ü_x:y";
         let label = label(LABEL_TAG, value).unwrap();
         assert_eq!(label, "flotilla.label:Crew_2fvessel_201_20_c3_bc_5fx_3ay");
-        assert_eq!(decode(label.strip_prefix("flotilla.label:").unwrap()).as_deref(), Some(value));
-    }
-
-    // Text the encoder would not have made is not a label this module wrote.
-    #[test]
-    fn an_encoding_the_module_would_not_make_does_not_decode() {
-        for encoded in ["a_41", "a_zz", "a_c3", "a_", "", "A_2F"] {
-            assert_eq!(decode(encoded), None, "{encoded}");
-        }
+        assert_eq!(kit::labels::decode(label.strip_prefix("flotilla.label:").unwrap()).as_deref(), Some(value));
     }
 
     // A label that does not fit Sprites' 128 bytes is refused, not cut.
