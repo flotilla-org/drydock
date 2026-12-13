@@ -17,7 +17,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use windows_sys::{
     Win32::{
-        Foundation::LocalFree,
+        Foundation::{GENERIC_ALL, LocalFree},
         System::{
             HostComputeSystem::{HCS_EVENT, HCS_EVENT_CALLBACK, HCS_OPERATION, HCS_OPERATION_COMPLETION, HCS_SYSTEM, HcsEventOptionNone},
             LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
@@ -27,8 +27,6 @@ use windows_sys::{
 };
 
 pub use windows_sys::Win32::System::HostComputeSystem::HcsEventSystemExited as SYSTEM_EXITED;
-
-const GENERIC_ALL: u32 = 0x1000_0000;
 
 type CreateOperation = unsafe extern "system" fn(*const c_void, HCS_OPERATION_COMPLETION) -> HCS_OPERATION;
 type CloseOperation = unsafe extern "system" fn(HCS_OPERATION);
@@ -62,12 +60,17 @@ struct Api {
     revoke: VmAccess,
 }
 
+/// Ids, documents and paths drydock makes, which hold no NUL: one would cut
+/// the string short at the boundary.
 fn wide(text: &str) -> Vec<u16> {
+    debug_assert!(!text.contains('\0'), "an HCS string holds a NUL: {text:?}");
     text.encode_utf16().chain(Some(0)).collect()
 }
 fn wide_path(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().chain(Some(0)).collect()
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    debug_assert!(!wide.contains(&0), "an HCS path holds a NUL: {}", path.display());
+    wide.into_iter().chain(Some(0)).collect()
 }
 /// The text of a NUL-terminated UTF-16 string HCS owns.
 ///
@@ -157,13 +160,62 @@ async fn run(doing: &str, timeout: Duration, call: impl FnOnce(&Api, HCS_OPERATI
 }
 
 /// An operation in flight and its callback's context, held across the wait.
+/// Dropped before its callback came (a timeout, or a caller that gave up),
+/// it leaves a task that closes the operation and frees the context once
+/// the callback does come: nothing is freed under a callback that may still
+/// read it, and nothing stays behind once it has.
 struct Pending {
     operation: HCS_OPERATION,
+    /// Null once the operation is closed and the context freed, or left.
     waiting: *mut Waiting,
+    done: oneshot::Receiver<()>,
 }
 // SAFETY: HCS operations may be used from any thread, and the context is
 // only read through its mutex.
 unsafe impl Send for Pending {}
+
+/// What a dropped [`Pending`] hands its cleanup task.
+struct Late {
+    operation: HCS_OPERATION,
+    waiting: *mut Waiting,
+}
+// SAFETY: as for `Pending`.
+unsafe impl Send for Late {}
+impl Late {
+    /// Closes the operation and frees its context.
+    ///
+    /// # Safety
+    /// The operation's callback has run, or the operation never started.
+    unsafe fn close(self) {
+        if let Ok(api) = api() {
+            // SAFETY: the operation is ours, closed once.
+            unsafe { (api.close_operation)(self.operation) };
+        }
+        // SAFETY: per the contract above, no callback reads the context.
+        drop(unsafe { Box::from_raw(self.waiting) });
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.waiting.is_null() {
+            return;
+        }
+        let late = Late { operation: self.operation, waiting: self.waiting };
+        let (_, done) = oneshot::channel();
+        let done = std::mem::replace(&mut self.done, done);
+        // Woken by the callback alone; with no runtime (the process is
+        // ending) the operation and its context are left.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if done.await.is_ok() {
+                    // SAFETY: the callback has run: it sent before returning.
+                    unsafe { late.close() };
+                }
+            });
+        }
+    }
+}
 
 /// [`run`]'s HRESULT, whether it failed or not, and its result document;
 /// an error only when the operation could not be made or did not end in time.
@@ -172,12 +224,13 @@ async fn outcome(doing: &str, timeout: Duration, call: impl FnOnce(&Api, HCS_OPE
     let (sender, done) = oneshot::channel();
     let waiting = Box::into_raw(Box::new(Waiting(Mutex::new(Some(sender)))));
     // SAFETY: the callback and its context outlive the operation (below).
-    let pending = Pending { operation: unsafe { (api.create_operation)(waiting.cast(), Some(completed)) }, waiting };
-    if pending.operation.is_null() {
+    let operation = unsafe { (api.create_operation)(waiting.cast(), Some(completed)) };
+    if operation.is_null() {
         // SAFETY: no operation holds the context.
-        drop(unsafe { Box::from_raw(pending.waiting) });
+        drop(unsafe { Box::from_raw(waiting) });
         return Err(failure(doing, super::host::hresult::E_OUTOFMEMORY, None));
     }
+    let mut pending = Pending { operation, waiting, done };
     let started = call(api, pending.operation);
     if started < 0 {
         // A call that fails starts nothing. HCS does not document that a
@@ -186,10 +239,11 @@ async fn outcome(doing: &str, timeout: Duration, call: impl FnOnce(&Api, HCS_OPE
         // a callback that might still read it.
         // SAFETY: the operation is ours to close.
         unsafe { (api.close_operation)(pending.operation) };
+        pending.waiting = ptr::null_mut();
         return Ok((started, None));
     }
-    if tokio::time::timeout(timeout, done).await.is_err() {
-        // The callback may still come: its context and the operation stay.
+    if tokio::time::timeout(timeout, &mut pending.done).await.is_err() {
+        // The callback may still come: dropping `pending` leaves its cleanup.
         return Err(ProtocolError::Unavailable {
             reason: format!("HCS {doing} did not complete within {timeout:?}"),
             retry_after: None,
@@ -205,11 +259,10 @@ async fn outcome(doing: &str, timeout: Duration, call: impl FnOnce(&Api, HCS_OPE
         // SAFETY: freed once, as HcsGetOperationResult's caller must.
         unsafe { LocalFree(document.cast()) };
     }
+    let late = Late { operation: pending.operation, waiting: pending.waiting };
+    pending.waiting = ptr::null_mut();
     // SAFETY: the callback has run and no longer reads its context.
-    unsafe {
-        (api.close_operation)(pending.operation);
-        drop(Box::from_raw(pending.waiting));
-    }
+    unsafe { late.close() };
     Ok((hr, text))
 }
 
@@ -223,7 +276,8 @@ pub struct Event {
     pub data: Option<String>,
 }
 
-/// Where a compute system's events go; one per handle, kept for the life
+/// Where a compute system's events go (unbounded: a VM has a handful in its
+/// life, and the callback must not block); one per handle, kept for the life
 /// of the process, since HCS gives no point after which it calls no more.
 struct Sink {
     id: String,
@@ -275,7 +329,10 @@ impl System {
         .await;
         let system = (!system.0.is_null()).then_some(system);
         created?;
-        system.ok_or_else(|| failure(&format!("create {id}"), super::host::hresult::HCS_E_SYSTEM_NOT_FOUND, None))
+        system.ok_or_else(|| ProtocolError::Internal {
+            reason: format!("HCS create {id} succeeded but returned no handle"),
+            provider_error: "HcsCreateComputeSystem broke its contract".into(),
+        })
     }
     /// The compute system `id`, or None when HCS has none.
     pub fn open(id: &str) -> Result<Option<Self>> {
