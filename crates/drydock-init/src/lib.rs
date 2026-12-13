@@ -54,7 +54,8 @@ const BOOT_PARAMETERS: &str = "console=ttyS0 reboot=k panic=1 nomodule i8042.noa
 /// read-only base, the first disk on the VM's SCSI controller; LUNs are
 /// scanned in order (`scsi_mod.scan=sync`), so the writable and data drives
 /// are the second and third, and `rootwait` waits for VMBus to offer them.
-const HYPERV_BOOT_PARAMETERS: &str = "console=ttyS0 quiet panic=1 nomodule dummy.numdummies=0 root=/dev/sda rootwait scsi_mod.scan=sync ro";
+/// `initcall_blacklist=virtio_vsock_init`: Linux takes one vsock transport, and the shared kernel's virtio one would leave hv_sock EBUSY.
+const HYPERV_BOOT_PARAMETERS: &str = "console=ttyS0 quiet panic=1 nomodule dummy.numdummies=0 root=/dev/sda rootwait scsi_mod.scan=sync ro initcall_blacklist=virtio_vsock_init";
 
 /// The hypervisor a guest boots under, which decides the kernel parameters
 /// beside the init's.

@@ -75,8 +75,12 @@ pub struct Settings {
     /// How long reading a compute system's properties, or listing compute
     /// systems, may take.
     pub query_seconds: u64,
-    /// How long a Hyper-V socket connect to the agent may take.
+    /// How long connecting to the agent's Hyper-V socket may take in all.
     pub connect_seconds: u64,
+    /// How long one connect attempt may take. A connect made before the
+    /// guest's hv_sock driver is up never completes, so it is given up after
+    /// this and made again, until `connect_seconds` have passed.
+    pub connect_attempt_millis: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -96,6 +100,7 @@ impl Default for Settings {
             terminate_seconds: 60,
             query_seconds: 30,
             connect_seconds: 10,
+            connect_attempt_millis: 500,
         }
     }
 }
@@ -128,6 +133,7 @@ impl Settings {
             ("terminate_seconds", parsed.terminate_seconds),
             ("query_seconds", parsed.query_seconds),
             ("connect_seconds", parsed.connect_seconds),
+            ("connect_attempt_millis", parsed.connect_attempt_millis),
         ];
         if let Some((key, _)) = positive.iter().find(|(_, value)| *value == 0) {
             return Err(settings_error(format!("{key} must be positive")));
@@ -140,6 +146,26 @@ impl Settings {
             return Err(settings_error("vsock_port 4294967295 is VMADDR_PORT_ANY"));
         }
         Ok(parsed)
+    }
+}
+
+/// Connects with attempts of at most `attempt` each, made one after another
+/// until one succeeds or `overall` has passed. Only an attempt that timed
+/// out is made again: any other failure is the answer, and the caller's own
+/// pacing decides whether to try later.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn connect_within<T, F: Future<Output = std::io::Result<T>>>(
+    overall: std::time::Duration,
+    attempt: std::time::Duration,
+    mut connect: impl FnMut(std::time::Duration) -> F,
+) -> std::io::Result<T> {
+    let deadline = tokio::time::Instant::now() + overall;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match connect(attempt.min(remaining)).await {
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut && tokio::time::Instant::now() < deadline => {}
+            result => return result,
+        }
     }
 }
 
@@ -179,7 +205,55 @@ mod tests {
         refused(with("initrd", json!("initrd.img")), "must be absolute");
         refused(with("pause_seconds", json!(0)), "pause_seconds must be positive");
         refused(with("connect_seconds", json!(0)), "connect_seconds must be positive");
+        refused(with("connect_attempt_millis", json!(0)), "connect_attempt_millis must be positive");
         refused(with("writable_bytes", json!(MIB + 1)), "whole MiB");
         refused(with("vsock_port", json!(u32::MAX)), "VMADDR_PORT_ANY");
+    }
+
+    // Reaching the agent: attempts that time out (as one made before the
+    // guest's hv_sock is up does) are made again, each no longer than the
+    // attempt limit, until one connects or the overall time is spent; any
+    // other failure is answered at once, with no further attempt.
+    #[tokio::test(start_paused = true)]
+    async fn connects_are_retried_in_short_attempts_within_the_deadline() {
+        use std::{io, time::Duration};
+        let (overall, attempt) = (Duration::from_secs(10), Duration::from_millis(500));
+        let timed_out = |given: Duration| async move {
+            tokio::time::sleep(given).await;
+            Err::<(), _>(io::Error::from(io::ErrorKind::TimedOut))
+        };
+        // The driver comes up after 1.8 s: four attempts time out, and the fifth,
+        // made at 2 s, connects.
+        let started = tokio::time::Instant::now();
+        let mut given = vec![];
+        let connected = connect_within(overall, attempt, |limit| {
+            given.push(limit);
+            let up = started.elapsed() >= Duration::from_millis(1800);
+            async move { if up { Ok("connected") } else { timed_out(limit).await.map(|()| "") } }
+        })
+        .await;
+        assert_eq!(connected.unwrap(), "connected");
+        assert_eq!(given, [attempt; 5]);
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        // Never up: attempts until the deadline, the last cut to what remains.
+        let started = tokio::time::Instant::now();
+        let mut given = vec![];
+        let overall = Duration::from_millis(1200);
+        let failed = connect_within(overall, attempt, |limit| {
+            given.push(limit);
+            timed_out(limit)
+        })
+        .await;
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(given, [attempt, attempt, Duration::from_millis(200)]);
+        assert_eq!(started.elapsed(), overall);
+        // Refused is an answer: one attempt, at once.
+        let mut attempts = 0;
+        let refused = connect_within(overall, attempt, |_| {
+            attempts += 1;
+            std::future::ready(Err::<(), _>(io::Error::from(io::ErrorKind::ConnectionRefused)))
+        })
+        .await;
+        assert_eq!((refused.unwrap_err().kind(), attempts), (io::ErrorKind::ConnectionRefused, 1));
     }
 }

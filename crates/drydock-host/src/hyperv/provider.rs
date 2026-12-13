@@ -809,7 +809,9 @@ impl Provider for HyperV {
             return Err(unavailable(format!("{id} is not running")));
         };
         let service = hvsock::parse_guid(&document::vsock_service(self.settings.vsock_port)).expect("a GUID");
-        hvsock::connect(runtime, service, Self::seconds(self.settings.connect_seconds))
+        let (overall, attempt) =
+            (Self::seconds(self.settings.connect_seconds), Duration::from_millis(self.settings.connect_attempt_millis));
+        super::connect_within(overall, attempt, |limit| hvsock::connect(runtime, service, limit))
             .await
             .map_err(|e| unavailable(format!("the agent's Hyper-V socket in {id}: {e}")))
     }

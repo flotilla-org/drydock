@@ -1,5 +1,7 @@
-//! drydock-client reaches a host over the platform's local endpoint: a
-//! Unix socket on Unix, an owner-only named pipe on Windows.
+//! How drydockd finds and reaches its hosts on this platform: drydock-client
+//! reaches a host over the platform's local endpoint (a Unix socket on Unix,
+//! an owner-only named pipe on Windows), and the host binary is found beside
+//! drydock's own under the platform's file name.
 use drydock::{
     api::{ConfigUpdate, ProviderApi},
     client::Client,
@@ -72,4 +74,14 @@ async fn clients_reach_a_host_over_the_local_endpoint() {
     let mut echoed = [0; 23];
     stream.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"over the local endpoint");
+}
+
+// drydockd finds drydock-host beside its own binary by the platform's file
+// name: `drydock-host.exe` on Windows. Cargo's test binaries live in `deps/`,
+// so the lookup's step above `deps/` finds the binary Cargo built.
+#[test]
+fn hosts_are_found_beside_drydock_by_the_platforms_file_name() {
+    let found = drydock::local::companion("drydock-host", "DRYDOCK_TEST_HOST_BIN_UNSET").unwrap();
+    let built = std::path::Path::new(env!("CARGO_BIN_EXE_drydock-host"));
+    assert_eq!(std::fs::canonicalize(found).unwrap(), std::fs::canonicalize(built).unwrap());
 }

@@ -10,7 +10,9 @@ use std::{
 };
 
 pub fn companion(name: &str, override_var: &str) -> Result<PathBuf, String> {
-    rigging_process::resolve_sibling_binary(name, override_var, &rigging_process::ProcessEnvVars, std::env::current_exe, |p| p.is_file())
+    // The file's name carries the platform's suffix: `drydock-host.exe` on Windows.
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    rigging_process::resolve_sibling_binary(&file, override_var, &rigging_process::ProcessEnvVars, std::env::current_exe, |p| p.is_file())
 }
 /// Create `path`, and refuse one that is not private to this user. Windows
 /// has no mode bits or owner uid to check: there the directory is only
