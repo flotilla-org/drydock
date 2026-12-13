@@ -1,5 +1,6 @@
 //! What HCS's answers mean to drydock: the reason a host is refused, the
-//! protocol error a failed call is, and the cause of a compute system's exit.
+//! protocol error a failed call is, the cause of a compute system's exit,
+//! and how a builder VM's run went.
 //! Pure, so the words are the same on every host the module is built for.
 use drydock_protocol::{GoneCause, ProtocolError};
 use serde::{Deserialize, Serialize};
@@ -132,6 +133,74 @@ impl Exit {
     }
 }
 
+/// The step of making a filesystem in the builder VM that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildStep {
+    /// The builder VM never got as far as mke2fs: creating or starting it,
+    /// its kernel and initramfs, or the guest's mounts and drives.
+    Boot,
+    /// mke2fs in the guest, or the guest stopping while it ran.
+    Mke2fs,
+    /// Taking the made disk back: checking it and storing it in the cache.
+    CopyBack,
+}
+impl std::fmt::Display for BuildStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Boot => "boot",
+            Self::Mke2fs => "mke2fs",
+            Self::CopyBack => "the copy back",
+        })
+    }
+}
+
+/// A builder run that made no filesystem: the step, why, and what the guest
+/// printed on its console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildFailure {
+    pub step: BuildStep,
+    pub reason: String,
+    pub console: String,
+}
+/// The most of a builder's console a failure carries: its end.
+const CONSOLE_TAIL: usize = 4000;
+impl BuildFailure {
+    pub fn new(step: BuildStep, reason: impl Into<String>, console: &str) -> Self {
+        let start = console.len().saturating_sub(CONSOLE_TAIL);
+        let start = (start..=console.len()).find(|i| console.is_char_boundary(*i)).unwrap_or(console.len());
+        Self { step, reason: reason.into(), console: console[start..].to_owned() }
+    }
+    /// As drydock reports it: the step and reason, the console beside them.
+    pub fn error(&self) -> ProtocolError {
+        let console =
+            if self.console.trim().is_empty() { "(the builder's console printed nothing)".to_owned() } else { self.console.clone() };
+        ProtocolError::Internal {
+            reason: format!("the Hyper-V builder VM failed at {}: {}", self.step, self.reason),
+            provider_error: format!("builder console:\n{console}"),
+        }
+    }
+}
+
+/// How a builder run went, from what its console printed and how its
+/// compute system exited (`None`: it did not finish in time). It made the
+/// filesystem only when it said so and then reset itself.
+pub fn judge(console: &str, exit: Option<&Exit>) -> Result<(), BuildFailure> {
+    use drydock_init::builder::{Outcome, Stage, outcome};
+    let ended = match exit {
+        Some(exit) => format!("it exited ({})", exit.words()),
+        None => "it did not finish within build_seconds".to_owned(),
+    };
+    let fail = |step, reason: String| Err(BuildFailure::new(step, reason, console));
+    match outcome(console) {
+        Outcome::Made if exit.is_some_and(|e| e.cause() == GoneCause::GuestPoweredOff) => Ok(()),
+        Outcome::Made => fail(BuildStep::Mke2fs, format!("the filesystem was made, but {ended} before the guest reset")),
+        Outcome::NotStarted => fail(BuildStep::Boot, format!("the builder never started (its kernel or initramfs failed); {ended}")),
+        Outcome::Failed { stage: Stage::Start, reason } => fail(BuildStep::Boot, reason),
+        Outcome::Failed { stage: Stage::Make, reason } => fail(BuildStep::Mke2fs, reason),
+        Outcome::Unfinished => fail(BuildStep::Mke2fs, format!("the builder stopped before saying how mke2fs went; {ended}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +250,31 @@ mod tests {
         assert!(refusal(Ok(()), 0x8000_4005_u32 as i32, account).unwrap().contains("HRESULT 0x80004005"));
         assert_eq!(refusal(Ok(()), 0, account), None);
         assert_eq!(refusal(Ok(()), 1, account), None);
+    }
+
+    // A builder run made its filesystem only when its console says so and
+    // the guest then reset itself. Otherwise the failure names its step: boot
+    // when the builder never started or could not ready its drives, mke2fs
+    // when mke2fs failed (with its reason), or when the guest stopped or ran
+    // out of time on the way; and it carries the end of the console.
+    #[test]
+    fn builder_runs_are_judged_by_their_console_and_exit() {
+        use drydock_init::builder::{MADE, STARTED, Stage, failed};
+        let reset = Exit { exit_type: Some("GracefulExit".into()), ..Exit::default() };
+        let crashed = Exit { status: -1070137082, exit_type: Some("UnexpectedExit".into()), ..Exit::default() };
+        let made = format!("{STARTED}\r\n{MADE}\r\n");
+        assert_eq!(judge(&made, Some(&reset)), Ok(()));
+        let step = |console: &str, exit: Option<&Exit>| judge(console, exit).unwrap_err().step;
+        assert_eq!(step(&made, Some(&crashed)), BuildStep::Mke2fs);
+        assert_eq!(step("Kernel panic - not syncing: no init found\n", Some(&reset)), BuildStep::Boot);
+        assert_eq!(step(&format!("{STARTED}\n{}\n", failed(Stage::Start, "wait for the drives: EIO")), Some(&reset)), BuildStep::Boot);
+        let no_space = format!("{STARTED}\nmke2fs: Not enough space\n{}\n", failed(Stage::Make, "mke2fs exited with exit status: 1"));
+        let failure = judge(&no_space, Some(&reset)).unwrap_err();
+        assert_eq!((failure.step, failure.reason.as_str()), (BuildStep::Mke2fs, "mke2fs exited with exit status: 1"));
+        let ProtocolError::Internal { reason, provider_error } = failure.error() else { panic!("an internal error") };
+        assert!(reason.contains("failed at mke2fs") && provider_error.contains("Not enough space"), "{reason} / {provider_error}");
+        assert_eq!(step(&format!("{STARTED}\n"), None), BuildStep::Mke2fs);
+        let long = format!("{STARTED}\n{}", "é".repeat(CONSOLE_TAIL));
+        assert!(BuildFailure::new(BuildStep::Boot, "", &long).console.len() <= CONSOLE_TAIL, "the console is cut to its end");
     }
 }

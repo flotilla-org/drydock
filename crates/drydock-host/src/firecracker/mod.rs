@@ -657,11 +657,10 @@ impl Provider for Firecracker {
         let build = vm::BaseBuild {
             http: self.http.clone(),
             vendor: "Firecracker",
-            mke2fs: &self.settings.mke2fs,
             unpacked_bytes: self.settings.unpacked_bytes,
             work: work.path(),
         };
-        vm::build_base(build, &r, &platform, &built).await?;
+        vm::build_base(build, &self.settings.mke2fs, &r, &platform, &built).await?;
         tokio::fs::rename(&built, &base).await.map_err(io_failure("storing the base"))?;
         Ok(prepared)
     }

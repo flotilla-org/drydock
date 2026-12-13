@@ -1,5 +1,5 @@
 //! The HCS compute system document (schema 2.1) of one VM: a Linux kernel
-//! booted directly, a size HCS holds it to, three drives on one SCSI
+//! booted directly, a size HCS holds it to, its drives on one SCSI
 //! controller, a COM port for the serial console, Hyper-V sockets open to
 //! this account on the agent's service alone, and no network adapter.
 //!
@@ -15,6 +15,12 @@ pub fn vsock_service(port: u32) -> String {
     format!("{port:08x}-facb-11e6-bd58-64006a7986d3")
 }
 
+/// One drive, at the next LUN.
+pub struct Drive<'a> {
+    pub path: &'a Path,
+    pub read_only: bool,
+}
+
 /// One VM, as its document states it.
 pub struct Vm<'a> {
     /// Names every compute system of this provider instance, for listing.
@@ -24,8 +30,9 @@ pub struct Vm<'a> {
     pub command_line: &'a str,
     pub cpus: u32,
     pub memory_mib: u64,
-    /// The read-only root, the writable drive and the data drive, in LUN order.
-    pub drives: [&'a Path; 3],
+    /// In LUN order: a vessel's read-only root, writable drive and data
+    /// drive; a builder's target and its tar.
+    pub drives: Vec<Drive<'a>>,
     pub vsock_port: u32,
     /// The account allowed to reach the agent's service, as a SID.
     pub account: &'a str,
@@ -33,6 +40,9 @@ pub struct Vm<'a> {
     pub console: &'a str,
     /// A saved state to restore instead of booting.
     pub restore: Option<PathBuf>,
+    /// Whether the compute system outlives drydock-host's handle to it: a
+    /// vessel does, and a restart finds it again; a builder does not.
+    pub outlives_handle: bool,
 }
 
 fn text(path: &Path) -> String {
@@ -49,8 +59,7 @@ impl Vm<'_> {
             .drives
             .iter()
             .enumerate()
-            // The root is the base's child: written by no guest.
-            .map(|(lun, path)| (lun.to_string(), json!({"Type": "VirtualDisk", "Path": text(path), "ReadOnly": lun == 0})))
+            .map(|(lun, drive)| (lun.to_string(), json!({"Type": "VirtualDisk", "Path": text(drive.path), "ReadOnly": drive.read_only})))
             .collect();
         // Everyone is refused every service but the agent's, which only this
         // account (and the system) may bind or connect to.
@@ -82,8 +91,7 @@ impl Vm<'_> {
         json!({
             "Owner": self.owner,
             "SchemaVersion": {"Major": 2, "Minor": 1},
-            // The VM outlives drydock-host: a restart finds it again.
-            "ShouldTerminateOnLastHandleClosed": false,
+            "ShouldTerminateOnLastHandleClosed": !self.outlives_handle,
             "VirtualMachine": vm,
         })
     }

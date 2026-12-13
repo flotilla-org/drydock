@@ -1,8 +1,9 @@
 //! What drydock's VM modules share: the guest kernel they boot, checked
 //! against drydock's kernel fragment, and the read-only ext4 base an OCI
 //! image becomes, with drydock's init and agent in it ([`image`]). The
-//! Firecracker module boots the base as a raw drive; the Hyper-V module as a
-//! VHDX.
+//! Firecracker module makes the filesystem with mke2fs on the host and boots
+//! it as a raw drive; the Hyper-V module makes it with the same mke2fs call in
+//! a builder VM and boots it as a VHDX.
 pub mod image;
 
 use crate::module::{Result, refused};
@@ -74,17 +75,33 @@ pub struct BaseBuild<'a> {
     pub http: Arc<dyn rigging_http_client::HttpClient>,
     /// The module's name for itself, in refusals.
     pub vendor: &'a str,
-    pub mke2fs: &'a Path,
     /// The most the image's layers, the tools image's included, may unpack to.
     pub unpacked_bytes: u64,
     /// An empty directory for the layers and the flattened tar.
     pub work: &'a Path,
 }
 
+/// A base's content as one tar, and the filesystem that holds it.
+pub struct Flat {
+    /// In the build's work directory.
+    pub tar: PathBuf,
+    /// The filesystem's size, in whole MiB.
+    pub bytes: u64,
+    pub inodes: u64,
+}
+
 /// The image and the tools image pulled by digest, their layers applied into
-/// one tar, and that made into an ext4 filesystem at `out`, sized to hold it.
-/// Refused when the tools image carries no init or agent.
-pub async fn build_base(build: BaseBuild<'_>, r: &PrepareRequest, platform: &Platform, out: &Path) -> Result<()> {
+/// one tar, and that made into an ext4 filesystem at `out` with `mke2fs` on
+/// this host, sized to hold it.
+pub async fn build_base(build: BaseBuild<'_>, mke2fs: &Path, r: &PrepareRequest, platform: &Platform, out: &Path) -> Result<()> {
+    let flat = flatten_base(build, r, platform).await?;
+    image::mke2fs(mke2fs, out, flat.bytes, Some((&flat.tar, flat.inodes))).await
+}
+
+/// The image and the tools image pulled by digest and their layers applied
+/// into one tar, with the size of the filesystem to make from it. Refused
+/// when the tools image carries no init or agent.
+pub async fn flatten_base(build: BaseBuild<'_>, r: &PrepareRequest, platform: &Platform) -> Result<Flat> {
     let mut budget = build.unpacked_bytes;
     let mut layers =
         image::pull(build.http.clone(), &r.image_digest, r.image_pull.clone(), platform, build.work, "base", &mut budget).await?;
@@ -107,5 +124,5 @@ pub async fn build_base(build: BaseBuild<'_>, r: &PrepareRequest, platform: &Pla
         }
     }
     let (bytes, inodes) = image::base_size(&flattened);
-    image::mke2fs(build.mke2fs, out, bytes, Some((&tar, inodes))).await
+    Ok(Flat { tar, bytes, inodes })
 }

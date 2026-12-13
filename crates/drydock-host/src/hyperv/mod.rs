@@ -4,7 +4,10 @@
 //! saved state and record live in a directory of the instance's cache: a
 //! read-only root, the differencing child of a VHDX base made once per image
 //! digest; a writable drive and a data drive, children of empty ext4
-//! templates made once per size. The guest has no network adapter: drydockd
+//! templates made once per size. Windows has no usable mke2fs, so every ext4
+//! filesystem is made by a builder VM: a short-lived compute system booting
+//! the same kernel with the builder's initramfs, which runs Linux's mke2fs on
+//! an empty VHDX, filling it from the image's tar. The guest has no network adapter: drydockd
 //! reaches the agent's vsock listener over a Hyper-V socket, and the guest's
 //! only way out is the agent's capture, carried over that same socket.
 //!
@@ -40,7 +43,7 @@ use drydock_protocol::*;
 use serde::Deserialize;
 use std::path::PathBuf;
 
-/// `cache` and `kernel` have no default: they name this host's files.
+/// `cache`, `kernel` and `builder` have no default: they name this host's files.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -50,9 +53,10 @@ pub struct Settings {
     pub kernel: Option<KernelSetting>,
     /// An initial ramdisk, when the kernel wants one; drydock's needs none.
     pub initrd: Option<PathBuf>,
-    /// mke2fs, 1.47.1 or later built with libarchive; a bare name is looked
-    /// up on PATH.
-    pub mke2fs: PathBuf,
+    /// The builder VM's initramfs (`crates/drydock-init/builder`), with
+    /// Linux's mke2fs: bases and empty drives are made in a short-lived VM
+    /// booting the kernel with it.
+    pub builder: Option<PathBuf>,
     /// How often drydockd lists VMs.
     pub poll_seconds: u64,
     /// The agent's vsock port in the guest, and so its Hyper-V service.
@@ -66,6 +70,8 @@ pub struct Settings {
     /// How long creating and starting a compute system may take, restoring
     /// a saved state included.
     pub start_seconds: u64,
+    /// How long one builder VM may take, from its creation to its exit.
+    pub build_seconds: u64,
     /// How long a pause or a resume may take.
     pub pause_seconds: u64,
     /// How long saving a paused VM's state may take.
@@ -88,13 +94,14 @@ impl Default for Settings {
             cache: None,
             kernel: None,
             initrd: None,
-            mke2fs: "mke2fs".into(),
+            builder: None,
             poll_seconds: 5,
             vsock_port: 1024,
             writable_bytes: 4 * GIB,
             nofile: 1 << 20,
             unpacked_bytes: 64 * GIB,
             start_seconds: 120,
+            build_seconds: 1800,
             pause_seconds: 30,
             save_seconds: 300,
             terminate_seconds: 60,
@@ -107,20 +114,20 @@ impl Default for Settings {
 
 fn settings_error(reason: impl std::fmt::Display) -> ProtocolError {
     refused(format!(
-        "invalid Hyper-V settings ({reason}); for example settings = {{ cache = 'D:\\drydock', kernel = {{ path = 'D:\\kernels\\bzImage', sha256 = \"…\" }} }}"
+        "invalid Hyper-V settings ({reason}); for example settings = {{ cache = 'D:\\drydock', kernel = {{ path = 'D:\\kernels\\bzImage', sha256 = \"…\" }}, builder = 'D:\\kernels\\drydock-builder.cpio' }}"
     ))
 }
 
 impl Settings {
-    /// An instance's settings: every key known, `cache` and `kernel` given,
+    /// An instance's settings: every key known, `cache`, `kernel` and `builder` given,
     /// paths absolute on this host, counts and timeouts positive.
     pub fn parse(settings: &serde_json::Value) -> Result<Self> {
         let parsed: Self = serde_json::from_value(settings.clone()).map_err(settings_error)?;
-        let (Some(cache), Some(kernel)) = (&parsed.cache, &parsed.kernel) else {
-            return Err(settings_error("cache and kernel are required"));
+        let (Some(cache), Some(kernel), Some(builder)) = (&parsed.cache, &parsed.kernel, &parsed.builder) else {
+            return Err(settings_error("cache, kernel and builder are required"));
         };
-        if ![cache, &kernel.path].into_iter().chain(&parsed.initrd).all(|p| p.is_absolute()) {
-            return Err(settings_error("cache, the kernel's path and initrd must be absolute"));
+        if ![cache, &kernel.path, builder].into_iter().chain(&parsed.initrd).all(|p| p.is_absolute()) {
+            return Err(settings_error("cache, the kernel's path, builder and initrd must be absolute"));
         }
         let positive = [
             ("poll_seconds", parsed.poll_seconds),
@@ -128,6 +135,7 @@ impl Settings {
             ("nofile", parsed.nofile),
             ("unpacked_bytes", parsed.unpacked_bytes),
             ("start_seconds", parsed.start_seconds),
+            ("build_seconds", parsed.build_seconds),
             ("pause_seconds", parsed.pause_seconds),
             ("save_seconds", parsed.save_seconds),
             ("terminate_seconds", parsed.terminate_seconds),
@@ -178,17 +186,21 @@ mod tests {
         if cfg!(windows) { "C:\\drydock" } else { "/srv/drydock" }
     }
     fn minimal() -> serde_json::Value {
-        json!({"cache": root(), "kernel": {"path": format!("{}{}bzImage", root(), std::path::MAIN_SEPARATOR), "sha256": "ab"}})
+        let file = |name: &str| format!("{}{}{name}", root(), std::path::MAIN_SEPARATOR);
+        json!({"cache": root(), "kernel": {"path": file("bzImage"), "sha256": "ab"}, "builder": file("drydock-builder.cpio")})
     }
 
-    // An instance needs its cache and kernel, given as absolute paths, and
+    // An instance needs its cache, kernel and builder, given as absolute paths, and
     // takes every other key's default; an unknown key, a relative path, a
     // zero count or timeout, a writable drive of part of a MiB, or the
     // vsock wildcard port is refused, naming the key and showing an example.
     #[test]
     fn settings_are_parsed_with_defaults_and_refused_when_wrong() {
         let parsed = Settings::parse(&minimal()).unwrap();
-        assert_eq!(parsed, Settings { cache: parsed.cache.clone(), kernel: parsed.kernel.clone(), ..Settings::default() });
+        assert_eq!(
+            parsed,
+            Settings { cache: parsed.cache.clone(), kernel: parsed.kernel.clone(), builder: parsed.builder.clone(), ..Settings::default() }
+        );
         let with = |key: &str, value: serde_json::Value| {
             let mut settings = minimal();
             settings[key] = value;
@@ -199,7 +211,10 @@ mod tests {
             let reason = result.unwrap_err().to_string();
             assert!(reason.contains(words) && reason.contains("for example"), "{reason}");
         };
-        refused(Settings::parse(&json!({"cache": root()})), "cache and kernel are required");
+        refused(Settings::parse(&json!({"cache": root()})), "cache, kernel and builder are required");
+        refused(with("builder", json!("drydock-builder.cpio")), "must be absolute");
+        refused(with("mke2fs", json!("mke2fs")), "mke2fs");
+        refused(with("build_seconds", json!(0)), "build_seconds must be positive");
         refused(with("vcpus", json!(2)), "vcpus");
         refused(with("cache", json!("relative")), "must be absolute");
         refused(with("initrd", json!("initrd.img")), "must be absolute");

@@ -283,6 +283,29 @@ pub fn from_raw(raw: &Path, out: &Path) -> io::Result<()> {
     })
 }
 
+/// An empty dynamic VHDX of `size` bytes (whole 512-byte sectors) at `out`:
+/// every block in the zero state, so it reads as zeros and takes no space
+/// until written. The Hyper-V builder makes a filesystem on one.
+pub fn empty(out: &Path, size: u64) -> io::Result<()> {
+    if !size.is_multiple_of(u64::from(LOGICAL_SECTOR)) {
+        return Err(invalid(format!("{size} bytes is not whole 512-byte sectors")));
+    }
+    let layout = Layout { size, parent: None };
+    layout.write(out, |_, _| {
+        let mut bat = vec![0u64; layout.entries() as usize];
+        for n in 0..layout.blocks() {
+            bat[(n + n / CHUNK_RATIO) as usize] = PAYLOAD_ZERO;
+        }
+        Ok(bat)
+    })
+}
+
+/// Whether the VHDX at `path` can be a parent: one drydock or Hyper-V wrote,
+/// of 512-byte sectors, with no log left to replay.
+pub fn parent_ready(path: &Path) -> io::Result<()> {
+    read_parent(path).map(drop)
+}
+
 /// An empty differencing VHDX at `out` over the VHDX at `parent`, which it
 /// names by its absolute path and current data identity: every block reads
 /// from the parent until the VM writes it. The parent must not be written
@@ -412,5 +435,21 @@ mod tests {
         let parent = read_parent(&base).unwrap();
         assert!(named(&guid_text(&parent.data_write)), "the child's locator names the parent's data identity");
         assert!(named(std::path::absolute(&base).unwrap().to_str().unwrap()), "the child's locator names the parent's path");
+    }
+
+    // An empty disk reads back, through the independent reader, as zeros of
+    // its size, its last block partial; and it can be a parent.
+    #[test]
+    fn empty_disks_read_as_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 3 * BLOCK + 7 * 512;
+        let (disk, zeros) = (dir.path().join("empty.vhdx"), dir.path().join("zeros.raw"));
+        empty(&disk, size).unwrap();
+        File::create(&zeros).unwrap().set_len(size).unwrap();
+        let reader = VhdxReader::open(&disk).unwrap();
+        assert_eq!(reader.virtual_disk_size(), size);
+        assert!(reads_as(reader, &zeros));
+        parent_ready(&disk).unwrap();
+        assert!(empty(&disk, size + 1).is_err(), "a size of part of a sector is refused");
     }
 }

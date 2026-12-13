@@ -55,7 +55,12 @@ const BOOT_PARAMETERS: &str = "console=ttyS0 reboot=k panic=1 nomodule i8042.noa
 /// scanned in order (`scsi_mod.scan=sync`), so the writable and data drives
 /// are the second and third, and `rootwait` waits for VMBus to offer them.
 /// `initcall_blacklist=virtio_vsock_init`: Linux takes one vsock transport, and the shared kernel's virtio one would leave hv_sock EBUSY.
-const HYPERV_BOOT_PARAMETERS: &str = "console=ttyS0 quiet panic=1 nomodule dummy.numdummies=0 root=/dev/sda rootwait scsi_mod.scan=sync ro initcall_blacklist=virtio_vsock_init";
+macro_rules! hyperv_shared_parameters {
+    () => {
+        "console=ttyS0 quiet panic=1 nomodule scsi_mod.scan=sync initcall_blacklist=virtio_vsock_init"
+    };
+}
+const HYPERV_BOOT_PARAMETERS: &str = concat!(hyperv_shared_parameters!(), " dummy.numdummies=0 root=/dev/sda rootwait ro");
 
 /// The hypervisor a guest boots under, which decides the kernel parameters
 /// beside the init's.
@@ -272,6 +277,134 @@ impl Config {
             return Err(ConfigError::TooLong { length, limit: COMMAND_LINE_LIMIT });
         }
         Ok(line)
+    }
+}
+
+/// The Hyper-V module's builder: a short-lived VM that makes an ext4
+/// filesystem with Linux's mke2fs, since Windows has none that keeps a tar's
+/// extended attributes. It boots drydock's kernel with the builder's
+/// initramfs, whose `/init` is `drydock-builder` and which carries mke2fs.
+/// The drive to make is the first on the VM's SCSI controller and the tar,
+/// when there is one, the second, read-only. The builder says how it went on
+/// the serial console, in the lines this module names; the host reads them.
+pub mod builder {
+    use super::ConfigError;
+
+    /// The drive the filesystem is made on: LUN 0.
+    pub const TARGET: &str = "/dev/sda";
+    /// The tar it is filled from: LUN 1.
+    pub const TAR: &str = "/dev/sdb";
+    /// Where the initramfs carries mke2fs.
+    pub const MKE2FS: &str = "/sbin/mke2fs";
+    /// Printed once the builder runs, with the console open.
+    pub const STARTED: &str = "drydock-builder: started";
+    /// Printed once the filesystem is made and synced.
+    pub const MADE: &str = "drydock-builder: made";
+    /// Printed, with the stage and the reason after it, when it is not.
+    pub const FAILED: &str = "drydock-builder: failed: ";
+    const KEY: &str = "drydock.build=";
+
+    /// What the builder is to make: an empty filesystem, or one filled from
+    /// the tar with this many inodes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Job {
+        pub inodes: Option<u64>,
+    }
+    impl Job {
+        /// The kernel command line the builder boots with under Hyper-V.
+        pub fn command_line(&self) -> String {
+            let job = match self.inodes {
+                Some(inodes) => format!("tar:{inodes}"),
+                None => "empty".into(),
+            };
+            format!("{} rdinit=/init {KEY}{job}", hyperv_shared_parameters!())
+        }
+        /// The job from a whole command line, as `/proc/cmdline` holds it.
+        pub fn decode(command_line: &str) -> Result<Self, ConfigError> {
+            let mut jobs = command_line.split_ascii_whitespace().filter_map(|p| p.strip_prefix(KEY));
+            let job = jobs.next().ok_or(ConfigError::Missing("build"))?;
+            if jobs.next().is_some() {
+                return Err(ConfigError::Repeated("build"));
+            }
+            let inodes = match job.strip_prefix("tar:") {
+                None if job == "empty" => None,
+                Some(n) => Some(
+                    n.parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| ConfigError::Invalid { key: "build", reason: format!("{n:?} is not a positive inode count") })?,
+                ),
+                None => return Err(ConfigError::Invalid { key: "build", reason: format!("{job:?} is neither empty nor tar:<inodes>") }),
+            };
+            Ok(Self { inodes })
+        }
+    }
+
+    /// mke2fs's arguments making ext4 on `target`, filled from `tar` with
+    /// `inodes` inodes when given (`-` is standard input). The Firecracker
+    /// module runs them on the host and the builder in the guest. The root is
+    /// root's: mke2fs would otherwise give it to the user running it.
+    pub fn mke2fs_arguments(target: &str, tar: Option<(&str, u64)>) -> Vec<String> {
+        let mut arguments: Vec<String> = ["-q", "-F", "-t", "ext4", "-b", "4096", "-E", "root_owner=0:0"].map(String::from).into();
+        if let Some((tar, inodes)) = tar {
+            arguments.extend(["-N".into(), inodes.to_string(), "-d".into(), tar.into()]);
+        }
+        arguments.push(target.into());
+        arguments
+    }
+
+    /// Where in its run the builder failed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Stage {
+        /// Readying the guest: its mounts, its job and its drives.
+        Start,
+        /// Making the filesystem: mke2fs and its input.
+        Make,
+    }
+    impl Stage {
+        fn name(self) -> &'static str {
+            match self {
+                Self::Start => "start",
+                Self::Make => "make",
+            }
+        }
+    }
+    /// The console line saying the builder failed at `stage`.
+    pub fn failed(stage: Stage, reason: &str) -> String {
+        format!("{FAILED}{}: {reason}", stage.name())
+    }
+
+    /// How a builder's run went, by what it printed on its console.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Outcome {
+        /// It never said it started: the kernel or the initramfs failed.
+        NotStarted,
+        /// It started and said nothing more: it stopped on the way.
+        Unfinished,
+        Failed {
+            stage: Stage,
+            reason: String,
+        },
+        Made,
+    }
+    /// The outcome the console's last builder line states.
+    pub fn outcome(console: &str) -> Outcome {
+        let mut outcome = Outcome::NotStarted;
+        for line in console.lines().map(|l| l.trim_end_matches('\r')) {
+            if line == STARTED {
+                outcome = Outcome::Unfinished;
+            } else if line == MADE {
+                outcome = Outcome::Made;
+            } else if let Some(failure) = line.strip_prefix(FAILED) {
+                let (stage, reason) = match failure.split_once(": ") {
+                    Some(("make", reason)) => (Stage::Make, reason),
+                    Some(("start", reason)) => (Stage::Start, reason),
+                    _ => (Stage::Start, failure),
+                };
+                outcome = Outcome::Failed { stage, reason: reason.to_owned() };
+            }
+        }
+        outcome
     }
 }
 
@@ -503,5 +636,33 @@ mod tests {
         }
         assert_eq!(kernel::missing(&config), expected);
         assert_eq!(kernel::release(&config), Some("6.18.65"));
+    }
+
+    // A builder's job survives its command line, which carries the Hyper-V
+    // boot's shared parameters and nothing the VM's init reads; a line with
+    // no job, two, or a bad count is refused. Its console reads as the last
+    // builder line printed: none, started, failed with the reason, or made.
+    #[hegel::test]
+    fn builder_jobs_and_outcomes_read_back(tc: hegel::TestCase) {
+        use builder::{Job, Outcome, outcome};
+        let inodes = tc.draw(gs::optional(gs::integers::<u64>().min_value(1)));
+        let job = Job { inodes };
+        let line = job.command_line();
+        assert_eq!(Job::decode(&line), Ok(job));
+        assert!(line.contains("initcall_blacklist=virtio_vsock_init") && line.contains("rdinit=/init"), "{line}");
+        assert!(line.len() <= COMMAND_LINE_LIMIT);
+        assert_eq!(Job::decode("console=ttyS0"), Err(ConfigError::Missing("build")));
+        assert_eq!(Job::decode(&format!("{line} drydock.build=empty")), Err(ConfigError::Repeated("build")));
+        assert!(matches!(Job::decode("drydock.build=tar:0"), Err(ConfigError::Invalid { key: "build", .. })));
+        let boot = "[    0.000000] Linux version 6.18\r\n";
+        assert_eq!(outcome(boot), Outcome::NotStarted);
+        let started = format!("{boot}{}\r\n", builder::STARTED);
+        assert_eq!(outcome(&started), Outcome::Unfinished);
+        let failed =
+            format!("{started}mke2fs: Not enough space\n{}\n", builder::failed(builder::Stage::Make, "mke2fs exited with status 1"));
+        assert_eq!(outcome(&failed), Outcome::Failed { stage: builder::Stage::Make, reason: "mke2fs exited with status 1".into() });
+        let unready = format!("{started}{}\n", builder::failed(builder::Stage::Start, "wait for the drives: EIO"));
+        assert_eq!(outcome(&unready), Outcome::Failed { stage: builder::Stage::Start, reason: "wait for the drives: EIO".into() });
+        assert_eq!(outcome(&format!("{started}{}\n", builder::MADE)), Outcome::Made);
     }
 }

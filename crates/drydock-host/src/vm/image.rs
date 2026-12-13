@@ -405,21 +405,18 @@ pub fn clear_probes(work: &Path) {
 }
 
 /// An ext4 filesystem in the file `image`, `bytes` long and sparse, holding
-/// `tar` when given. Its root is root's: mke2fs would otherwise give it to
-/// the user running it.
+/// `tar` when given, made with the arguments the Hyper-V builder uses too.
 pub async fn mke2fs(program: &Path, image: &Path, bytes: u64, tar: Option<(&Path, u64)>) -> Result<()> {
     let file = File::create(image).map_err(|e| internal(format!("cannot create {}", image.display()), e))?;
     file.set_len(bytes).map_err(|e| internal(format!("cannot size {}", image.display()), e))?;
     drop(file);
     let mut command = tokio::process::Command::new(program);
     // A caller that gives up ends mke2fs too, so its files close and its
-    // directory can go (Windows removes no directory with a file open in it).
+    // directory can go.
     command.kill_on_drop(true);
-    command.args(["-q", "-F", "-t", "ext4", "-b", "4096", "-E", "root_owner=0:0"]);
-    if let Some((tar, inodes)) = tar {
-        command.arg("-N").arg(inodes.to_string()).arg("-d").arg(tar);
-    }
-    command.arg(image);
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let tar = tar.map(|(tar, inodes)| (text(tar), inodes));
+    command.args(drydock_init::builder::mke2fs_arguments(&text(image), tar.as_ref().map(|(tar, inodes)| (tar.as_str(), *inodes))));
     let output = command.output().await.map_err(|e| internal(format!("cannot run {}", program.display()), e))?;
     if !output.status.success() {
         let _ = std::fs::remove_file(image);

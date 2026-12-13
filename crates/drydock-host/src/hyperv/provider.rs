@@ -1,7 +1,7 @@
 //! The module and provider over HCS (see the module's own documentation).
 use super::{
     Settings, document, hcs,
-    host::{self, Exit},
+    host::{self, BuildFailure, BuildStep, Exit},
     hvsock, vhdx,
 };
 use crate::{
@@ -10,7 +10,7 @@ use crate::{
         image::{check_prepare, content_name},
     },
     module::*,
-    vm::{self, check_kernel, image},
+    vm::{self, check_kernel},
 };
 use async_trait::async_trait;
 use drydock_init::{Bind, Boot, Config};
@@ -32,7 +32,8 @@ const HYPERV: Vendor = Vendor("Hyper-V");
 /// Bumped when the base's layout changes, so bases are made again; and when
 /// the init's kernel parameters change, since each base carries the init it
 /// was made with and the host's command line must be one it reads.
-const BASE_FORMAT: &str = "1";
+/// 2: made by the builder VM, with the image's extended attributes.
+const BASE_FORMAT: &str = "2";
 const RECORD: &str = "record.json";
 /// The compute system document the VM was made with, read again to restore it.
 const DOCUMENT: &str = "system.json";
@@ -52,6 +53,11 @@ const AGENT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbi
 /// The most vCPUs one request may ask for. Hyper-V allows more per VM; this
 /// bounds what one vessel can take of the host.
 const MAX_CPUS: f64 = 64.0;
+/// The builder VM's size: mke2fs needs little memory, even for a large base.
+const BUILDER_CPUS: u32 = 2;
+const BUILDER_MEMORY_MIB: u64 = 1024;
+/// The most of a builder's console kept while it runs: its end.
+const CONSOLE_KEPT: usize = 1 << 20;
 
 pub struct HyperVModule;
 
@@ -71,7 +77,6 @@ impl Module for HyperVModule {
             std::fs::create_dir_all(cache.join(directory))
                 .map_err(|e| refused(format!("cannot make {}: {e}", cache.join(directory).display())))?;
         }
-        image::clear_probes(&cache.join("work"));
         let (events, received) = mpsc::unbounded_channel();
         let provider = Arc::new(HyperV {
             name: name.to_owned(),
@@ -89,6 +94,7 @@ impl Module for HyperVModule {
         });
         tokio::spawn(watch(provider.live.clone(), provider.cache.join("vms"), received));
         provider.readopt().await;
+        provider.clear_work().await;
         Ok(provider)
     }
 }
@@ -185,6 +191,25 @@ async fn watch(live: LiveMap, vms: PathBuf, mut events: mpsc::UnboundedReceiver<
     }
 }
 
+fn console_pipe(system: &str) -> String {
+    format!(r"\\.\pipe\{system}-com1")
+}
+
+/// Reads a builder's console until its VM ends and the pipe closes, keeping
+/// the end of what it printed in `kept`.
+async fn read_console(mut pipe: tokio::net::windows::named_pipe::NamedPipeClient, kept: Arc<Mutex<String>>) {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = vec![0u8; 16 * 1024];
+    while let Ok(read @ 1..) = pipe.read(&mut buffer).await {
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.push_str(&String::from_utf8_lossy(&buffer[..read]));
+        if kept.len() > CONSOLE_KEPT {
+            let cut = (kept.len() - CONSOLE_KEPT..kept.len()).find(|i| kept.is_char_boundary(*i)).unwrap_or(kept.len());
+            kept.drain(..cut);
+        }
+    }
+}
+
 fn platform() -> Platform {
     Platform::new("linux", "amd64")
 }
@@ -230,7 +255,12 @@ impl HyperV {
         format!("{}-{id}", self.owner)
     }
     fn console(&self, id: &str) -> String {
-        format!(r"\\.\pipe\{}-com1", self.system_id(id))
+        console_pipe(&self.system_id(id))
+    }
+    /// The compute system id builders of this cache are made under; each
+    /// adds its own random suffix.
+    fn builder_prefix(&self) -> String {
+        format!("{}-build-", self.owner)
     }
     fn seconds(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
@@ -329,6 +359,16 @@ impl HyperV {
             }
         };
         for found in listed {
+            // A builder left by a process that ended mid-build: its disks are
+            // in `work`, cleared next, and it is no environment.
+            if found.id.starts_with(&self.builder_prefix()) {
+                if let Ok(Some(builder)) = hcs::System::open(&found.id)
+                    && let Err(error) = builder.terminate(Self::seconds(self.settings.terminate_seconds)).await
+                {
+                    tracing::warn!(system = %found.id, %error, "cannot end a left-behind Hyper-V builder VM");
+                }
+                continue;
+            }
             let Some(id) = placed.iter().find(|id| self.system_id(id) == found.id) else {
                 tracing::warn!(system = %found.id, "a Hyper-V compute system of this cache has no VM directory; it is left running for the operator");
                 continue;
@@ -413,13 +453,164 @@ impl HyperV {
             .prefix("template-")
             .tempdir_in(self.cache.join("work"))
             .map_err(io_failure("making a work directory"))?;
-        let raw = work.path().join("empty.ext4");
-        image::mke2fs(&self.settings.mke2fs, &raw, bytes, None).await?;
         let built = work.path().join("empty.vhdx");
-        let (from, to) = (raw.clone(), built.clone());
-        blocking("making a template VHDX", move || vhdx::from_raw(&from, &to)).await?;
-        tokio::fs::rename(&built, &path).await.map_err(io_failure("storing a template"))?;
+        let console = self.build_ext4(work.path(), &built, bytes, None).await?;
+        self.copy_back(&built, &path, &console).await?;
         Ok(path)
+    }
+
+    /// An ext4 filesystem of `bytes` made on a new VHDX at `target` by a
+    /// builder VM, filled from the tar at `tar` with its inode count when
+    /// given; the tar's own disk is made beside it in `work`, and the tar
+    /// removed. Answers the builder's console.
+    async fn build_ext4(&self, work: &Path, target: &Path, bytes: u64, tar: Option<(&Path, u64)>) -> Result<String> {
+        self.kernel_unchanged().await?;
+        let (to, size) = (target.to_owned(), bytes);
+        blocking("making the builder's target disk", move || vhdx::empty(&to, size)).await?;
+        let tar_disk = match tar {
+            Some((tar, _)) => {
+                let disk = work.join("tar.vhdx");
+                let (from, to) = (tar.to_owned(), disk.clone());
+                blocking("making the builder's tar disk", move || {
+                    vhdx::from_raw(&from, &to)?;
+                    std::fs::remove_file(&from)
+                })
+                .await?;
+                Some(disk)
+            }
+            None => None,
+        };
+        let mut suffix = [0u8; 6];
+        getrandom::fill(&mut suffix)
+            .map_err(|e| ProtocolError::Internal { reason: "no random source".into(), provider_error: e.to_string() })?;
+        let system = format!("{}{}", self.builder_prefix(), suffix.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let console = console_pipe(&system);
+        let command_line = drydock_init::builder::Job { inodes: tar.map(|(_, inodes)| inodes) }.command_line();
+        let account = rigging_process::current_user_sid().map_err(io_failure("reading this account's SID"))?;
+        let builder = self.settings.builder.as_deref().expect("parse requires a builder");
+        let mut drives = vec![document::Drive { path: target, read_only: false }];
+        drives.extend(tar_disk.as_deref().map(|path| document::Drive { path, read_only: true }));
+        let vm = document::Vm {
+            owner: &self.owner,
+            kernel: &self.kernel,
+            initrd: Some(builder),
+            command_line: &command_line,
+            cpus: BUILDER_CPUS,
+            memory_mib: BUILDER_MEMORY_MIB,
+            drives,
+            vsock_port: self.settings.vsock_port,
+            account: &account,
+            console: &console,
+            restore: None,
+            // Ended by HCS when this process lets go of it, however it does.
+            outlives_handle: false,
+        };
+        let document = vm.document().to_string();
+        let granted: Vec<&Path> = [self.kernel.as_path(), builder, target].into_iter().chain(tar_disk.as_deref()).collect();
+        let ran = match granted.iter().try_for_each(|path| hcs::grant(&system, path)) {
+            Ok(()) => self.run_builder(&system, &document, &console).await,
+            Err(error) => Err(BuildFailure::new(BuildStep::Boot, format!("granting the builder its files: {error}"), "")),
+        };
+        for path in granted {
+            if let Err(error) = hcs::revoke(&system, path) {
+                tracing::debug!(%system, %error, path = %path.display(), "revoking a builder's access");
+            }
+        }
+        if let Some(disk) = tar_disk {
+            let _ = tokio::fs::remove_file(disk).await;
+        }
+        ran.map_err(|failure| failure.error())
+    }
+
+    /// Creates and starts the builder `system` from `document`, reads its
+    /// console, and waits for its exit, all within `build_seconds`; then
+    /// judges the run. Its compute system is ended whatever happens.
+    async fn run_builder(&self, system: &str, document: &str, console: &str) -> std::result::Result<String, BuildFailure> {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let kept = Arc::new(Mutex::new(String::new()));
+        let printed = || kept.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let start = Self::seconds(self.settings.start_seconds);
+        let run = async {
+            let boot =
+                |doing: &str, error: &dyn std::fmt::Display| BuildFailure::new(BuildStep::Boot, format!("{doing}: {error}"), &printed());
+            let handle = hcs::System::create(system, document, start).await.map_err(|e| boot("creating the builder VM", &e))?;
+            let (events, mut exits) = mpsc::unbounded_channel();
+            handle.watch(system, 0, events).map_err(|e| boot("watching the builder VM", &e))?;
+            // The worker serves COM1's pipe from creation, so all the guest
+            // prints is read; it is opened again after start only if not.
+            let mut reader = ClientOptions::new().open(console).ok().map(|pipe| tokio::spawn(read_console(pipe, kept.clone())));
+            handle.start(start).await.map_err(|e| boot("starting the builder VM", &e))?;
+            if reader.is_none() {
+                let pipe = ClientOptions::new().open(console).map_err(|e| boot(&format!("opening its console {console}"), &e))?;
+                reader = Some(tokio::spawn(read_console(pipe, kept.clone())));
+            }
+            let exit = loop {
+                match exits.recv().await {
+                    Some(event) if event.kind == hcs::SYSTEM_EXITED => {
+                        break event.data.as_deref().and_then(|d| serde_json::from_str::<Exit>(d).ok()).unwrap_or_default();
+                    }
+                    Some(_) => continue,
+                    None => break Exit::default(),
+                }
+            };
+            // The pipe closes with the VM: what it printed last is read.
+            if let Some(reader) = reader {
+                let _ = reader.await;
+            }
+            Ok::<_, BuildFailure>((handle, exit))
+        };
+        let ran = tokio::time::timeout(Self::seconds(self.settings.build_seconds), run).await;
+        if let Ok(Some(handle)) = hcs::System::open(system)
+            && let Err(error) = handle.terminate(Self::seconds(self.settings.terminate_seconds)).await
+        {
+            // Already stopped, or gone with its last handle.
+            tracing::debug!(%system, %error, "terminating a builder VM");
+        }
+        match ran {
+            Ok(Ok((_handle, exit))) => host::judge(&printed(), Some(&exit)).map(|()| printed()),
+            Ok(Err(failure)) => Err(BuildFailure { console: BuildFailure::new(failure.step, "", &printed()).console, ..failure }),
+            Err(_) => host::judge(&printed(), None).map(|()| printed()),
+        }
+    }
+
+    /// The disk a builder made at `built`, checked fit to be a parent and
+    /// stored at `to`.
+    async fn copy_back(&self, built: &Path, to: &Path, console: &str) -> Result<()> {
+        let checked = built.to_owned();
+        let stored = async {
+            tokio::task::spawn_blocking(move || vhdx::parent_ready(&checked)).await.map_err(std::io::Error::other)??;
+            tokio::fs::rename(built, to).await
+        };
+        stored.await.map_err(|e| BuildFailure::new(BuildStep::CopyBack, format!("storing {}: {e}", to.display()), console).error())
+    }
+
+    /// Refuses a kernel that changed since configure checked it, which every
+    /// row reports: a VM boots, restores and builds under that one only.
+    async fn kernel_unchanged(&self) -> Result<()> {
+        let kernel = self.settings.kernel.as_ref().expect("configure requires a kernel");
+        if check_kernel(kernel).await? != self.kernel_identity {
+            return Err(refused(format!(
+                "the kernel {} or the configuration beside it changed since this instance was configured",
+                kernel.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Empties `work`: what is there was left by a process that ended
+    /// mid-build or mid-provision, and builders it ran are ended already.
+    async fn clear_work(&self) {
+        let Ok(mut entries) = tokio::fs::read_dir(self.cache.join("work")).await else { return };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let removed = match entry.file_type().await {
+                Ok(kind) if kind.is_dir() => tokio::fs::remove_dir_all(&path).await,
+                _ => tokio::fs::remove_file(&path).await,
+            };
+            if let Err(error) = removed {
+                tracing::warn!(path = %path.display(), %error, "cannot clear a left-behind work file");
+            }
+        }
     }
 
     /// The compute system document of the VM `id`.
@@ -450,11 +641,18 @@ impl HyperV {
             // Whole, 1 to 64: provision checked, so the casts are exact.
             cpus: size.cpus as u32,
             memory_mib: size.memory_bytes / MIB,
-            drives: [&root, &writable, &data],
+            // The root is the base's child: written by no guest.
+            drives: vec![
+                document::Drive { path: &root, read_only: true },
+                document::Drive { path: &writable, read_only: false },
+                document::Drive { path: &data, read_only: false },
+            ],
             vsock_port: self.settings.vsock_port,
             account: &account,
             console: &console,
             restore: restore.then(|| dir.join(SAVED)),
+            // The VM outlives drydock-host: a restart finds it again.
+            outlives_handle: true,
         };
         Ok(vm.document())
     }
@@ -462,15 +660,7 @@ impl HyperV {
     /// Creates and starts the VM's compute system from its stored document,
     /// restoring its saved state when `restore`; adopts it once it runs.
     async fn boot(&self, id: &str, restore: bool) -> Result<()> {
-        // The kernel the VM boots, or restores under, must be the one
-        // configure checked, which every row reports.
-        let kernel = self.settings.kernel.as_ref().expect("configure requires a kernel");
-        if check_kernel(kernel).await? != self.kernel_identity {
-            return Err(refused(format!(
-                "the kernel {} or the configuration beside it changed since this instance was configured",
-                kernel.path.display()
-            )));
-        }
+        self.kernel_unchanged().await?;
         let dir = self.dir(id);
         let mut document: serde_json::Value = serde_json::from_slice(
             &tokio::fs::read(dir.join(DOCUMENT)).await.map_err(io_failure(format!("reading the document of {id}")))?,
@@ -529,8 +719,8 @@ impl HyperV {
         }
     }
 
-    /// What `refresh_readiness` checks: HCS for this account, the kernel,
-    /// and an mke2fs that makes a filesystem from a tar.
+    /// What `refresh_readiness` checks: HCS for this account, and the
+    /// kernel, the builder's initramfs and any initrd being files.
     async fn check_host(&self) -> std::result::Result<(), String> {
         let account = rigging_process::current_user_sid().unwrap_or_else(|_| "this account".into());
         let loaded = hcs::loaded();
@@ -541,19 +731,12 @@ impl HyperV {
         if let Some(reason) = host::refusal(loaded.as_ref().map(drop).map_err(String::as_str), listed, &account) {
             return Err(reason);
         }
-        for file in std::iter::once(&self.kernel).chain(&self.settings.initrd) {
+        for file in std::iter::once(&self.kernel).chain(&self.settings.builder).chain(&self.settings.initrd) {
             if !file.is_file() {
                 return Err(format!("{} is not a file", file.display()));
             }
         }
-        let banner = tokio::process::Command::new(&self.settings.mke2fs)
-            .arg("-V")
-            .output()
-            .await
-            .map_err(|e| format!("cannot run {}: {e}", self.settings.mke2fs.display()))?;
-        let banner = String::from_utf8_lossy(&banner.stderr).into_owned() + &String::from_utf8_lossy(&banner.stdout);
-        let work = self.cache.join("work");
-        image::mke2fs_ready(&banner, || image::mke2fs_probe(&self.settings.mke2fs, &work)).await
+        Ok(())
     }
 }
 
@@ -616,8 +799,8 @@ impl Provider for HyperV {
         *self.readiness.lock().unwrap_or_else(PoisonError::into_inner) = readiness;
     }
     /// The image and the tools image pulled by digest, their layers applied
-    /// into one tar, that made into an ext4 filesystem, and that a VHDX base,
-    /// once per image digest and platform.
+    /// into one tar, and that made an ext4 filesystem on a VHDX by a builder
+    /// VM, which is the base: once per image digest and platform.
     async fn prepare(&self, r: PrepareRequest, _: &Credentials) -> Result<Prepared> {
         let (_, platform) = check_prepare(HYPERV, &r, &[ImageRouteKind::RegistryPull], &platform())?;
         let id = content_name("hv-base-", 24, &[&r.image_digest, &platform.to_string(), BASE_FORMAT]);
@@ -637,19 +820,12 @@ impl Provider for HyperV {
             .prefix("prepare-")
             .tempdir_in(self.cache.join("work"))
             .map_err(io_failure("making a work directory"))?;
-        let ext4 = work.path().join("base.ext4");
-        let build = vm::BaseBuild {
-            http: self.http.clone(),
-            vendor: "Hyper-V",
-            mke2fs: &self.settings.mke2fs,
-            unpacked_bytes: self.settings.unpacked_bytes,
-            work: work.path(),
-        };
-        vm::build_base(build, &r, &platform, &ext4).await?;
+        let build =
+            vm::BaseBuild { http: self.http.clone(), vendor: "Hyper-V", unpacked_bytes: self.settings.unpacked_bytes, work: work.path() };
+        let flat = vm::flatten_base(build, &r, &platform).await?;
         let built = work.path().join("base.vhdx");
-        let (from, to) = (ext4.clone(), built.clone());
-        blocking("making the base VHDX", move || vhdx::from_raw(&from, &to)).await?;
-        tokio::fs::rename(&built, &base).await.map_err(io_failure("storing the base"))?;
+        let console = self.build_ext4(work.path(), &built, flat.bytes, Some((&flat.tar, flat.inodes))).await?;
+        self.copy_back(&built, &base, &console).await?;
         Ok(prepared)
     }
     /// A directory for the VM with its record, its three drives as children
