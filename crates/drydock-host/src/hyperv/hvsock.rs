@@ -32,7 +32,8 @@ fn winsock() -> io::Result<()> {
 /// A connection to `service` in the VM `vm`, given up after `timeout`, which
 /// Hyper-V's own connect timeout enforces.
 pub async fn connect(vm: GUID, service: GUID, timeout: Duration) -> io::Result<ByteStream> {
-    let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).min(300_000);
+    // At least 1 ms: what Hyper-V makes of a 0 timeout is not documented.
+    let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX).clamp(1, 300_000);
     let socket = tokio::task::spawn_blocking(move || -> io::Result<std::net::TcpStream> {
         winsock()?;
         // SAFETY: a plain socket call; checked below.
