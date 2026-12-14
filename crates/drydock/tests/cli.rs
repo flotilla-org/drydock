@@ -34,31 +34,6 @@ settings = {{}}
         "a".repeat(64)
     )
 }
-/// `dir` made private, as Unix socket servers require of their directory.
-fn private(dir: &std::path::Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-}
-async fn reference(dir: &std::path::Path) -> (std::path::PathBuf, tokio::task::JoinHandle<()>) {
-    private(dir);
-    let path = local::endpoint(dir, "reference");
-    let socket = path.clone();
-    let task = tokio::spawn(async move {
-        local::serve_host(drydock_host::Host::new(drydock_host::reference::registry()), socket, std::future::pending()).await.unwrap();
-    });
-    for _ in 0..200 {
-        if Client::local(&path).unwrap().hello().await.is_ok() {
-            return (path, task);
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("reference did not start");
-}
 // The daemon a `sh` shim started, ended by SIGTERM: Unix's harness.
 #[cfg(unix)]
 struct KillDaemon {
@@ -114,7 +89,7 @@ fn json(output: std::process::Output) -> serde_json::Value {
 #[tokio::test]
 async fn cli_starts_reuses_and_observes_between_calls() {
     let dir = tempfile::tempdir().unwrap();
-    let (host, task) = reference(dir.path()).await;
+    let (host, task) = local::reference(dir.path()).await;
     let token = dir.path().join("token");
     std::fs::write(&token, "test-token").unwrap();
     let xdg = dir.path().join("xdg");
@@ -269,7 +244,7 @@ async fn routing_environment(daemon: &Daemon, socket: &std::path::Path) -> Envir
 #[tokio::test]
 async fn daemon_routes_provider_api_and_streams() {
     let dir = tempfile::tempdir().unwrap();
-    let (socket, task) = reference(dir.path()).await;
+    let (socket, task) = local::reference(dir.path()).await;
     let token = dir.path().join("token");
     std::fs::write(&token, "token").unwrap();
     let config = Config::parse(&(config_text(&token) + "\n[providers.missing]\nmodule='absent'\ncredential={env='PATH'}\n")).unwrap();
@@ -356,7 +331,7 @@ fn generated_provider_lifecycle(tc: hegel::TestCase) {
         .collect();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let (socket, task) = reference(dir.path()).await;
+        let (socket, task) = local::reference(dir.path()).await;
         let token = dir.path().join("token");
         std::fs::write(&token, "token").unwrap();
         let run = dir.path().join("run");
@@ -433,7 +408,7 @@ fn generated_provider_lifecycle(tc: hegel::TestCase) {
 #[tokio::test]
 async fn cli_preserves_masked_provider_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
-    let (host, task) = reference(dir.path()).await;
+    let (host, task) = local::reference(dir.path()).await;
     let token = dir.path().join("token");
     std::fs::write(&token, "test-secret-value").unwrap();
     let text = format!(
@@ -490,7 +465,7 @@ async fn optional_discovery_failure_is_isolated_and_required_failure_is_reported
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let (socket, task) = reference(dir.path()).await;
+    let (socket, task) = local::reference(dir.path()).await;
     let token = dir.path().join("token");
     std::fs::write(&token, "token").unwrap();
     let config = Config::parse(&(config_text(&token) + "\n[providers.python]\nmodule='python-only'\ncredential={env='PATH'}\n")).unwrap();
@@ -539,7 +514,7 @@ async fn launch_waits_for_agent_hello_only_when_declared() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (socket, task) = reference(dir.path()).await;
+    let (socket, task) = local::reference(dir.path()).await;
     let image = format!("image@sha256:{}", "a".repeat(64));
     let text = format!(
         "[providers.plain]\nmodule='reference'\ncredential={{env='PATH'}}\nimage='{image}'\nsettings={{}}\n\
@@ -585,7 +560,7 @@ async fn launch_records_the_prepared_platform() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (socket, task) = reference(dir.path()).await;
+    let (socket, task) = local::reference(dir.path()).await;
     let image = format!("image@sha256:{}", "a".repeat(64));
     let text = format!("[providers.plain]\nmodule='reference'\ncredential={{env='PATH'}}\nimage='{image}'\nsettings={{}}\n");
     let run = dir.path().join("run");
@@ -621,7 +596,7 @@ async fn advertised_host(
         extract::Request,
         middleware::{self, Next},
     };
-    private(dir);
+    local::private(dir);
     let host = drydock_host::Host::new(drydock_host::reference::registry());
     let state = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let current = state.clone();
@@ -806,7 +781,7 @@ async fn discovery_without_hosts_or_listener() {
 #[tokio::test]
 async fn a_hosts_configuration_failure_is_its_readiness() {
     let dir = tempfile::tempdir().unwrap();
-    let (socket, task) = reference(dir.path()).await;
+    let (socket, task) = local::reference(dir.path()).await;
     let config = Config::parse(&format!(
         "[providers.failing]\nmodule = \"reference\"\ncredential = {{ env = \"PATH\" }}\nimage = \"image@sha256:{}\"\nsettings = {{ unavailable_to_configure = true }}\n",
         "a".repeat(64)

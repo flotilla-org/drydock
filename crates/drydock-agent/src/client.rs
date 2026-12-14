@@ -102,7 +102,7 @@ fn claim(endpoint: Endpoint) -> io::Result<Claim> {
             vec![EndpointKey::Unix(metadata.dev(), metadata.ino()), EndpointKey::UnixPath(path.clone())]
         }
         #[cfg(not(unix))]
-        Endpoint::Unix(path) => return Err(no_unix_sockets(path)),
+        Endpoint::Unix(_) => unreachable!("canonical refuses a Unix socket on this host"),
         Endpoint::Tcp(address) => {
             if !address.ip().is_loopback() || address.port() == 0 {
                 return Err(invalid("host TCP endpoint must be a dedicated loopback port"));

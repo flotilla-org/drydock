@@ -333,14 +333,11 @@ impl Supervisor {
                         "host runtime directory must be a private directory owned by this user".into(),
                     ));
                 }
-                let mut options = std::fs::OpenOptions::new();
-                options.read(true).write(true).create(true).truncate(false);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-                }
-                let lock = options
+                let lock = local::private_file()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
                     .open(self.runtime_directory.join(format!("{}.lock", spec.name)))
                     .map_err(|e| client::Error::InvalidRequest(format!("host lease: {e}")))?;
                 lock.try_lock().map_err(|_| client::Error::InvalidRequest(format!("host {} is supervised elsewhere", spec.name)))?;
@@ -606,11 +603,10 @@ fn missing_credential() -> client::Error {
 /// has no mode bits or owner uid to check, so there it need only be a file.
 async fn read_bearer_token(path: &Path) -> Result<Secret, client::Error> {
     use tokio::io::AsyncReadExt;
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = options.open(path).await.map_err(|e| client::Error::InvalidRequest(format!("bearer token file: {e}")))?;
+    let file = tokio::fs::OpenOptions::from(local::private_file().read(true).clone())
+        .open(path)
+        .await
+        .map_err(|e| client::Error::InvalidRequest(format!("bearer token file: {e}")))?;
     let metadata = file.metadata().await.map_err(|e| client::Error::InvalidRequest(format!("bearer token file: {e}")))?;
     #[cfg(unix)]
     let private = matches!(metadata.permissions().mode() & 0o7777, 0o400 | 0o600) && metadata.uid() == rustix::process::geteuid().as_raw();

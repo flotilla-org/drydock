@@ -698,11 +698,8 @@ impl Vessel {
         let temporary = self.file.with_extension("json.new");
         {
             use tokio::io::AsyncWriteExt;
-            let mut options = tokio::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            options.mode(0o600);
-            let mut file = options.open(&temporary).await.map_err(failed)?;
+            let options = crate::local::private_file().write(true).create(true).truncate(true).clone();
+            let mut file = tokio::fs::OpenOptions::from(options).open(&temporary).await.map_err(failed)?;
             file.write_all(&bytes).await.map_err(failed)?;
             file.sync_all().await.map_err(failed)?;
         }

@@ -5,15 +5,39 @@
 #![allow(dead_code)]
 use std::path::{Path, PathBuf};
 
-/// A directory only this user may enter, as Unix socket servers require.
-pub fn private_dir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+/// `dir` made one only this user may enter, as Unix socket servers require.
+pub fn private(dir: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+/// A new directory only this user may enter.
+pub fn private_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    private(dir.path());
     dir
+}
+
+/// A reference host serving at the endpoint `reference` in `dir`, made
+/// private, once it answers.
+pub async fn reference(dir: &Path) -> (PathBuf, tokio::task::JoinHandle<()>) {
+    private(dir);
+    let path = endpoint(dir, "reference");
+    let socket = path.clone();
+    let task = tokio::spawn(async move {
+        serve_host(drydock_host::Host::new(drydock_host::reference::registry()), socket, std::future::pending()).await.unwrap();
+    });
+    for _ in 0..200 {
+        if drydock::api::ProviderApi::hello(&drydock::client::Client::local(&path).unwrap()).await.is_ok() {
+            return (path, task);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("reference did not start");
 }
 
 /// The endpoint `name` in `dir`: `dir/<name>.sock`, or a pipe on Windows.

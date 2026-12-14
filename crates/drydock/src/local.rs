@@ -101,12 +101,19 @@ pub fn socket_lock_path(socket: &Path, suffix: &str) -> PathBuf {
     path.push(suffix);
     PathBuf::from(path)
 }
-pub fn lock(path: &Path) -> Result<std::fs::File, String> {
+/// Options for a file of this user's alone, never opened through a symlink
+/// nor blocking on a FIFO: on Unix, mode 0600 if made, `O_NOFOLLOW` and
+/// `O_NONBLOCK` (which a regular file's reads and writes ignore). Windows
+/// has neither to set; see [`private_dir`].
+pub(crate) fn private_file() -> std::fs::OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let f = options.open(path).map_err(|e| e.to_string())?;
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    options
+}
+pub fn lock(path: &Path) -> Result<std::fs::File, String> {
+    let f = private_file().read(true).write(true).create(true).truncate(false).open(path).map_err(|e| e.to_string())?;
     let meta = f.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() || !private(&meta) {
         return Err("unsafe lock file".into());
@@ -128,11 +135,7 @@ fn rotate_log(path: &Path) -> Result<std::fs::File, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    options.open(path).map_err(|e| e.to_string())
+    private_file().write(true).create_new(true).open(path).map_err(|e| e.to_string())
 }
 /// Serialize startup, recheck under the lock, and detach only a ready daemon.
 /// Reusing an existing daemon never reads the client-side config file.

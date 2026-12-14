@@ -13,10 +13,7 @@ pub async fn serve_local(
 ) -> std::io::Result<()> {
     let stop = runtime.shutdown(shutdown);
     let router = drydock::api::server_router(std::sync::Arc::new(runtime.clone()), runtime.stopping());
-    #[cfg(unix)]
-    return rigging_http_serve::UnixServer::bind(path, 0o600).await?.serve(router, rigging_http_serve::Caller::<()>::Unix, stop).await;
-    #[cfg(windows)]
-    return rigging_http_serve::PipeServer::bind(path)?.serve(router, rigging_http_serve::Caller::<()>::Custom(()), stop).await;
+    crate::local::bind(router, path.as_ref(), stop).await?.await
 }
 pub async fn client(runtime: Runtime, path: std::path::PathBuf) -> drydock::client::Client {
     use drydock::api::ProviderApi;
