@@ -7,7 +7,7 @@
 //! `Chipset.LinuxKernelDirect`, `HvSocket2`, `Scsi`, `ComPort`), in
 //! <https://learn.microsoft.com/en-us/virtualization/api/hcs/schemareference>.
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The service GUID a Linux guest's vsock port is reached at over Hyper-V
 /// sockets: the port in the first field of the vsock template.
@@ -44,8 +44,6 @@ pub struct Vm<'a> {
     pub agent: Option<AgentService<'a>>,
     /// The named pipe behind COM1.
     pub console: &'a str,
-    /// A saved state to restore instead of booting.
-    pub restore: Option<PathBuf>,
     /// Whether the compute system outlives drydock-host's handle to it: a
     /// vessel does, and a restart finds it again; a builder does not.
     pub outlives_handle: bool,
@@ -79,7 +77,7 @@ impl Vm<'_> {
                 "AllowWildcardBinds": true,
             }});
         }
-        let mut vm = json!({
+        let vm = json!({
             // A guest reset (its init's reboot, or a panic) ends the VM.
             "StopOnReset": true,
             "Chipset": {"LinuxKernelDirect": chipset},
@@ -91,9 +89,6 @@ impl Vm<'_> {
                 "ComPorts": {"0": {"NamedPipe": self.console}},
             },
         });
-        if let Some(saved) = &self.restore {
-            vm["RestoreState"] = restore_state(saved);
-        }
         json!({
             "Owner": self.owner,
             "SchemaVersion": {"Major": 2, "Minor": 1},

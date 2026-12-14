@@ -5,6 +5,7 @@
 //! it as a raw drive; the Hyper-V module makes it with the same mke2fs call in
 //! a builder VM and boots it as a VHDX.
 pub mod image;
+pub mod vms;
 
 use crate::module::{Result, refused};
 use drydock_init::kernel;

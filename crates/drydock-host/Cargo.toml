@@ -51,8 +51,9 @@ drydock-init = { path = "../drydock-init" }
 flate2 = "1"
 tempfile = "3"
 
-# Random identities in the Hyper-V module's VHDX files.
-getrandom = "0.3"
+# The Hyper-V module's VHDX files: their GUIDs and checksums.
+uuid = { version = "1", features = ["v4"] }
+crc32c = "0.6"
 
 # The Hyper-V module: HCS, Hyper-V sockets and the account's SID.
 [target.'cfg(windows)'.dependencies]

@@ -5,7 +5,7 @@
 //! VM, which the compute system's `StopOnReset` turns into its end.
 #[cfg(target_os = "linux")]
 mod linux {
-    use drydock_init::builder::{Job, MADE, MKE2FS, STARTED, Stage, TAR, TARGET, failed, mke2fs_arguments};
+    use drydock_init::builder::{Job, MADE, MKE2FS, STARTED, Step, TAR, TARGET, failed, mke2fs_arguments};
     use rustix::{
         fs::inotify,
         mount::{MountFlags, mount},
@@ -51,8 +51,8 @@ mod linux {
         })
     }
 
-    fn run() -> Result<(), (Stage, io::Error)> {
-        start().map_err(|e| (Stage::Start, e)).and_then(|job| make(job).map_err(|e| (Stage::Make, e)))
+    fn run() -> Result<(), (Step, io::Error)> {
+        start().map_err(|e| (Step::Boot, e)).and_then(|job| make(job).map_err(|e| (Step::Mke2fs, e)))
     }
 
     /// The mounts, the console, the job and its drives.

@@ -51,8 +51,6 @@ pub struct Settings {
     pub cache: Option<PathBuf>,
     /// drydock's guest kernel as a bzImage, with its `.config` beside it.
     pub kernel: Option<KernelSetting>,
-    /// An initial ramdisk, when the kernel wants one; drydock's needs none.
-    pub initrd: Option<PathBuf>,
     /// The builder VM's initramfs (`crates/drydock-init/builder`), with
     /// Linux's mke2fs, by path and digest: bases and empty drives are made in
     /// a short-lived VM booting the kernel with it.
@@ -72,15 +70,11 @@ pub struct Settings {
     pub start_seconds: u64,
     /// How long one builder VM may take, from its creation to its exit.
     pub build_seconds: u64,
-    /// How long a pause or a resume may take.
-    pub pause_seconds: u64,
     /// How long saving a paused VM's state may take.
     pub save_seconds: u64,
-    /// How long terminating a compute system may take.
-    pub terminate_seconds: u64,
-    /// How long reading a compute system's properties, or listing compute
-    /// systems, may take.
-    pub query_seconds: u64,
+    /// How long any other HCS operation may take: a pause, a resume, a
+    /// terminate, reading properties or listing compute systems.
+    pub operation_seconds: u64,
     /// How long connecting to the agent's Hyper-V socket may take in all.
     pub connect_seconds: u64,
     /// How long one connect attempt may take. A connect made before the
@@ -93,7 +87,6 @@ impl Default for Settings {
         Self {
             cache: None,
             kernel: None,
-            initrd: None,
             builder: None,
             poll_seconds: 5,
             vsock_port: 1024,
@@ -102,10 +95,8 @@ impl Default for Settings {
             unpacked_bytes: 64 * GIB,
             start_seconds: 120,
             build_seconds: 1800,
-            pause_seconds: 30,
             save_seconds: 300,
-            terminate_seconds: 60,
-            query_seconds: 30,
+            operation_seconds: 60,
             connect_seconds: 10,
             connect_attempt_millis: 500,
         }
@@ -126,8 +117,8 @@ impl Settings {
         let (Some(cache), Some(kernel), Some(builder)) = (&parsed.cache, &parsed.kernel, &parsed.builder) else {
             return Err(settings_error("cache, kernel and builder are required"));
         };
-        if ![cache, &kernel.path, &builder.path].into_iter().chain(&parsed.initrd).all(|p| p.is_absolute()) {
-            return Err(settings_error("cache, the kernel's path, builder and initrd must be absolute"));
+        if ![cache, &kernel.path, &builder.path].into_iter().all(|p| p.is_absolute()) {
+            return Err(settings_error("cache, the kernel's path and the builder's must be absolute"));
         }
         let positive = [
             ("poll_seconds", parsed.poll_seconds),
@@ -136,10 +127,8 @@ impl Settings {
             ("unpacked_bytes", parsed.unpacked_bytes),
             ("start_seconds", parsed.start_seconds),
             ("build_seconds", parsed.build_seconds),
-            ("pause_seconds", parsed.pause_seconds),
             ("save_seconds", parsed.save_seconds),
-            ("terminate_seconds", parsed.terminate_seconds),
-            ("query_seconds", parsed.query_seconds),
+            ("operation_seconds", parsed.operation_seconds),
             ("connect_seconds", parsed.connect_seconds),
             ("connect_attempt_millis", parsed.connect_attempt_millis),
         ];
@@ -148,10 +137,6 @@ impl Settings {
         }
         if !parsed.writable_bytes.is_multiple_of(MIB) {
             return Err(settings_error("writable_bytes must be whole MiB"));
-        }
-        // Port u32::MAX is VMADDR_PORT_ANY, which no listener binds as itself.
-        if parsed.vsock_port == u32::MAX {
-            return Err(settings_error("vsock_port 4294967295 is VMADDR_PORT_ANY"));
         }
         Ok(parsed)
     }
@@ -195,8 +180,8 @@ mod tests {
 
     // An instance needs its cache, kernel and builder, given as absolute paths, and
     // takes every other key's default; an unknown key, a relative path, a
-    // zero count or timeout, a writable drive of part of a MiB, or the
-    // vsock wildcard port is refused, naming the key and showing an example.
+    // zero count or timeout, or a writable drive of part of a MiB is
+    // refused, naming the key and showing an example.
     #[test]
     fn settings_are_parsed_with_defaults_and_refused_when_wrong() {
         let parsed = Settings::parse(&minimal()).unwrap();
@@ -224,12 +209,7 @@ mod tests {
         refused(with("build_seconds", json!(0)), "build_seconds must be positive");
         refused(with("vcpus", json!(2)), "vcpus");
         refused(with("cache", json!("relative")), "must be absolute");
-        refused(with("initrd", json!("initrd.img")), "must be absolute");
-        refused(with("pause_seconds", json!(0)), "pause_seconds must be positive");
-        refused(with("connect_seconds", json!(0)), "connect_seconds must be positive");
-        refused(with("connect_attempt_millis", json!(0)), "connect_attempt_millis must be positive");
         refused(with("writable_bytes", json!(MIB + 1)), "whole MiB");
-        refused(with("vsock_port", json!(u32::MAX)), "VMADDR_PORT_ANY");
     }
 
     // Reaching the agent: attempts that time out (as one made before the

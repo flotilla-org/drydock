@@ -6,25 +6,29 @@ use super::{
 };
 use crate::{
     kit::{
-        self, MIB, Vendor,
+        self, MIB, SizeLimits, Vendor,
         image::{check_prepare, content_name},
+        vessels::{not_found, unavailable},
     },
     module::*,
-    vm::{self, check_kernel},
+    vm::{
+        self, check_kernel,
+        vms::{Vms, guest_config, kernel_unchanged, platform},
+    },
 };
 use async_trait::async_trait;
-use drydock_init::{Bind, Boot, Config};
+use drydock_init::Boot;
 use drydock_protocol::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -37,7 +41,6 @@ const BASE_FORMAT: &str = "2";
 /// Bumped when templates are made differently, so they are made again: 2,
 /// by the builder VM.
 const TEMPLATE_FORMAT: &str = "2";
-const RECORD: &str = "record.json";
 /// The compute system document the VM was made with, read again to restore it.
 const DOCUMENT: &str = "system.json";
 const ROOT: &str = "root.vhdx";
@@ -48,14 +51,11 @@ const SAVED: &str = "saved.vmrs";
 const SAVED_COMPLETE: &str = "saved.complete";
 /// How the VM last ended, as HCS reported it.
 const EXIT: &str = "exit.json";
-/// Capabilities the agent's bounding set leaves out: rebooting is the init's,
-/// and the guest kernel loads no modules.
-const CAP_SYS_MODULE: u32 = 16;
-const CAP_SYS_BOOT: u32 = 22;
-const AGENT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-/// The most vCPUs one request may ask for. Hyper-V allows more per VM; this
-/// bounds what one vessel can take of the host.
-const MAX_CPUS: f64 = 64.0;
+/// Whole vCPUs up to 64 (Hyper-V allows more per VM; this bounds what one
+/// vessel takes of the host), at least 256 MiB of memory in steps of 2 MiB,
+/// and at least 64 MiB of disk (the data drive) in whole MiB.
+const SIZES: SizeLimits =
+    SizeLimits { cpus: (1, 64), memory: (256 * MIB, u64::MAX), memory_step: 2 * MIB, disk: (64 * MIB, u64::MAX), disk_step: MIB };
 /// The builder VM's size: mke2fs needs little memory, even for a large base.
 const BUILDER_CPUS: u32 = 2;
 const BUILDER_MEMORY_MIB: u64 = 1024;
@@ -64,28 +64,9 @@ const CONSOLE_KEPT: usize = 1 << 20;
 
 pub struct HyperVModule;
 
-/// The builder VMs this process is running, by compute system id: a
-/// configure's sweep of left-behind builders passes over them, whichever
-/// instance runs them.
-static RUNNING_BUILDERS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-/// When this process first configured a Hyper-V instance: a `work` entry
-/// changed since then is this process's, in flight, and a sweep keeps it.
-static FIRST_CONFIGURED: OnceLock<SystemTime> = OnceLock::new();
-
-/// Holds a builder's id in [`RUNNING_BUILDERS`] while its run lasts,
-/// however it ends.
-struct Running(String);
-impl Running {
-    fn new(system: &str) -> Self {
-        RUNNING_BUILDERS.lock().unwrap_or_else(PoisonError::into_inner).insert(system.to_owned());
-        Self(system.to_owned())
-    }
-}
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING_BUILDERS.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
-    }
-}
+/// This process's own directory in each cache's `work`, where it builds
+/// and stages; what any other process left there is cleared at configure.
+static PROCESS_WORK: OnceLock<String> = OnceLock::new();
 
 #[async_trait]
 impl Module for HyperVModule {
@@ -96,21 +77,22 @@ impl Module for HyperVModule {
         Size { cpus: 1.0, memory_bytes: 256 * MIB, disk_bytes: Some(64 * MIB) }
     }
     async fn configure(&self, name: &str, config: &ProviderConfiguration, http: Arc<dyn HttpClient>) -> Result<Arc<dyn Provider>> {
-        FIRST_CONFIGURED.get_or_init(SystemTime::now);
         let settings = Settings::parse(&json!(config.settings))?;
         let (cache, kernel) = (settings.cache.clone().expect("parsed"), settings.kernel.clone().expect("parsed"));
         let kernel_identity = check_kernel(&kernel).await?;
         let builder = settings.builder.as_ref().expect("parsed");
         vm::check_digest(&builder.path, &builder.sha256).await?;
-        for directory in ["bases", "templates", "vms", "work", "quarantine"] {
-            std::fs::create_dir_all(cache.join(directory))
-                .map_err(|e| refused(format!("cannot make {}: {e}", cache.join(directory).display())))?;
+        let work = cache.join("work").join(PROCESS_WORK.get_or_init(|| uuid::Uuid::new_v4().simple().to_string()));
+        clear_work(&cache.join("work"), &work).await;
+        for directory in [cache.join("bases"), cache.join("templates"), cache.join("vms"), cache.join("quarantine"), work.clone()] {
+            std::fs::create_dir_all(&directory).map_err(|e| refused(format!("cannot make {}: {e}", directory.display())))?;
         }
         let (events, received) = mpsc::unbounded_channel();
         let provider = Arc::new(HyperV {
             name: name.to_owned(),
             owner: format!("drydock-hv-{}", &kit::digest(&cache.to_string_lossy())[..8]),
-            cache,
+            vms: Vms::new(HYPERV, "hv", cache),
+            work,
             kernel: kernel.path,
             kernel_identity,
             settings,
@@ -118,12 +100,10 @@ impl Module for HyperVModule {
             live: Arc::new(Mutex::new(HashMap::new())),
             generation: AtomicU64::new(0),
             events,
-            holds: Mutex::new(HashMap::new()),
             readiness: Mutex::new(Readiness::Unknown { reason: "the host has not been checked yet".into() }),
         });
-        tokio::spawn(watch(provider.live.clone(), provider.cache.join("vms"), received));
+        tokio::spawn(watch(provider.live.clone(), provider.vms.cache.join("vms"), received));
         provider.readopt().await;
-        provider.clear_work().await;
         Ok(provider)
     }
 }
@@ -136,7 +116,7 @@ struct Record {
     platform: Platform,
     prepared: String,
     kernel: String,
-    /// The shared files the VM was granted: its kernel, initrd and parents.
+    /// The shared files the VM was granted: its kernel and parents.
     shared: Vec<PathBuf>,
 }
 
@@ -176,7 +156,9 @@ pub struct HyperV {
     name: String,
     /// The owner every compute system of this cache is made with.
     owner: String,
-    cache: PathBuf,
+    vms: Vms,
+    /// This process's directory in the cache's `work`.
+    work: PathBuf,
     kernel: PathBuf,
     kernel_identity: String,
     settings: Settings,
@@ -184,9 +166,6 @@ pub struct HyperV {
     live: LiveMap,
     generation: AtomicU64,
     events: mpsc::UnboundedSender<hcs::Event>,
-    /// One lock per VM id, base and template: a label is made once, a VM's
-    /// changes never interleave, and a base or template is built once.
-    holds: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     readiness: Mutex<Readiness>,
 }
 
@@ -239,46 +218,34 @@ async fn read_console(mut pipe: tokio::net::windows::named_pipe::NamedPipeClient
     }
 }
 
-fn platform() -> Platform {
-    Platform::new("linux", "amd64")
-}
-fn io_failure(doing: impl std::fmt::Display) -> impl FnOnce(std::io::Error) -> ProtocolError {
-    move |e| ProtocolError::Internal { reason: format!("Hyper-V module: {doing}"), provider_error: e.to_string() }
-}
-fn unavailable(reason: impl Into<String>) -> ProtocolError {
-    ProtocolError::Unavailable { reason: reason.into(), retry_after: None, provider_error: None }
-}
-fn not_found() -> ProtocolError {
-    ProtocolError::not_found("unknown Hyper-V VM")
-}
-/// An id is `hv-` and 12 lowercase hex digits, never a path.
-fn valid_id(id: &str) -> bool {
-    id.strip_prefix("hv-").is_some_and(|hex| hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-}
-fn environment_id(label: &str) -> String {
-    format!("hv-{}", &kit::digest(label)[..12])
-}
 async fn blocking<T: Send + 'static>(doing: &str, work: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| ProtocolError::Internal { reason: format!("Hyper-V module: {doing} stopped"), provider_error: e.to_string() })?
-        .map_err(io_failure(doing))
+        .map_err(HYPERV.io_failure(doing))
 }
-/// Writes `bytes` to `path` whole: staged beside it, then renamed.
-async fn write_whole(path: &Path, bytes: Vec<u8>) -> Result<()> {
-    let staged = path.with_extension("new");
-    tokio::fs::write(&staged, bytes).await.map_err(io_failure(format!("writing {}", path.display())))?;
-    tokio::fs::rename(&staged, path).await.map_err(io_failure(format!("writing {}", path.display())))
+/// Clears `work` of everything but this process's own directory `keep`: a
+/// cache belongs to one drydock-host at a time (its compute systems' owner
+/// is the cache's), so what is there is a process's that ended mid-build or
+/// mid-provision, and its builders ended with it.
+async fn clear_work(work: &Path, keep: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(work).await else { return };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let removed = match entry.file_type().await {
+            Ok(kind) if kind.is_dir() => tokio::fs::remove_dir_all(&path).await,
+            _ => tokio::fs::remove_file(&path).await,
+        };
+        if let Err(error) = removed {
+            tracing::warn!(path = %path.display(), %error, "cannot clear a left-behind work file");
+        }
+    }
 }
 
 impl HyperV {
-    async fn hold(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = self.holds.lock().unwrap_or_else(PoisonError::into_inner).entry(key.to_owned()).or_default().clone();
-        lock.lock_owned().await
-    }
-    fn dir(&self, id: &str) -> PathBuf {
-        self.cache.join("vms").join(id)
-    }
     /// The compute system's id: the cache's owner and the VM's id.
     fn system_id(&self, id: &str) -> String {
         format!("{}-{id}", self.owner)
@@ -297,18 +264,8 @@ impl HyperV {
     fn token(&self, id: &str) -> ResumeToken {
         ResumeToken { token: Secret::new(format!("hyperv:{}:{id}", self.name)) }
     }
-    async fn record(&self, id: &str) -> Result<Record> {
-        match tokio::fs::read(self.dir(id).join(RECORD)).await {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| ProtocolError::Internal {
-                reason: format!("the record of {id} cannot be read"),
-                provider_error: e.to_string(),
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(not_found()),
-            Err(e) => Err(io_failure(format!("reading the record of {id}"))(e)),
-        }
-    }
     fn suspended(&self, id: &str) -> bool {
-        self.dir(id).join(SAVED_COMPLETE).exists()
+        self.vms.dir(id).join(SAVED_COMPLETE).exists()
     }
     fn live_state(&self, id: &str) -> Option<(State, Arc<hcs::System>, windows_sys::core::GUID)> {
         let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -341,7 +298,7 @@ impl HyperV {
     /// Reads the held VM's runtime id and state from HCS. An exit reported
     /// meanwhile, or drydock's own ending of it, stands.
     async fn learn(&self, id: &str, system: &hcs::System) -> Result<()> {
-        let properties = system.properties(Self::seconds(self.settings.query_seconds)).await?;
+        let properties = system.properties(Self::seconds(self.settings.operation_seconds)).await?;
         let properties: Properties = serde_json::from_str(&properties).map_err(|_| HYPERV.incomplete("properties"))?;
         let runtime = hvsock::parse_guid(&properties.runtime_id).ok_or_else(|| HYPERV.incomplete("properties"))?;
         if let Some(entry) = self.live.lock().unwrap_or_else(PoisonError::into_inner).get_mut(id) {
@@ -362,25 +319,9 @@ impl HyperV {
     /// be read is moved to `quarantine`; a compute system of this owner with
     /// no directory is named in the log and left alone.
     async fn readopt(&self) {
-        let Ok(mut entries) = tokio::fs::read_dir(self.cache.join("vms")).await else { return };
-        let mut placed = Vec::new();
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if valid_id(&name) && self.record(&name).await.is_ok() {
-                placed.push(name);
-                continue;
-            }
-            let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
-            let to = self.cache.join("quarantine").join(format!("{name}-{stamp}"));
-            match tokio::fs::rename(entry.path(), &to).await {
-                Ok(()) => {
-                    tracing::warn!(from = %entry.path().display(), to = %to.display(), "quarantined a Hyper-V VM directory drydock cannot place")
-                }
-                Err(error) => tracing::warn!(path = %entry.path().display(), %error, "cannot quarantine a Hyper-V VM directory"),
-            }
-        }
+        let placed = self.vms.placed::<Record>().await;
         let query = document::owned_by(&self.owner).to_string();
-        let listed = match hcs::enumerate(&query, Self::seconds(self.settings.query_seconds)).await {
+        let listed = match hcs::enumerate(&query, Self::seconds(self.settings.operation_seconds)).await {
             Ok(listed) => serde_json::from_str::<Vec<Properties>>(&listed).unwrap_or_default(),
             Err(error) => {
                 tracing::warn!(%error, "cannot list this cache's Hyper-V compute systems; none is adopted");
@@ -388,17 +329,9 @@ impl HyperV {
             }
         };
         for found in listed {
-            // A builder left by a process that ended mid-build: its disks are
-            // in `work`, cleared next, and it is no environment.
+            // A builder is this process's own, in flight: HCS ends one when
+            // the process that made it lets go of it.
             if found.id.starts_with(&self.builder_prefix()) {
-                if RUNNING_BUILDERS.lock().unwrap_or_else(PoisonError::into_inner).contains(&found.id) {
-                    continue;
-                }
-                if let Ok(Some(builder)) = hcs::System::open(&found.id)
-                    && let Err(error) = builder.terminate(Self::seconds(self.settings.terminate_seconds)).await
-                {
-                    tracing::warn!(system = %found.id, %error, "cannot end a left-behind Hyper-V builder VM");
-                }
                 continue;
             }
             let Some(id) = placed.iter().find(|id| self.system_id(id) == found.id) else {
@@ -437,7 +370,7 @@ impl HyperV {
                 ("exited", Observation::Gone { cause: Some(exit.cause()) })
             }
             None if self.suspended(id) => ("saved", kit::stopped(StopCause::SuspendedByRequest)),
-            None => match tokio::fs::read(self.dir(id).join(EXIT)).await.ok().and_then(|b| serde_json::from_slice::<Exit>(&b).ok()) {
+            None => match tokio::fs::read(self.vms.dir(id).join(EXIT)).await.ok().and_then(|b| serde_json::from_slice::<Exit>(&b).ok()) {
                 Some(exit) => {
                     words = Some(exit.words());
                     ("exited", Observation::Gone { cause: Some(exit.cause()) })
@@ -466,25 +399,23 @@ impl HyperV {
         }
     }
     async fn find(&self, id: &str) -> Result<Environment> {
-        if !valid_id(id) {
+        if !self.vms.valid_id(id) {
             return Err(not_found());
         }
-        let record = self.record(id).await?;
+        let record = self.vms.record::<Record>(id).await?;
         Ok(self.environment(id, record).await)
     }
 
     /// The empty ext4 filesystem of `bytes` as a VHDX, made once per size;
     /// each VM's drive of that size is a child of it.
     async fn template(&self, bytes: u64) -> Result<PathBuf> {
-        let path = self.cache.join("templates").join(format!("ext4-{TEMPLATE_FORMAT}-{bytes}.vhdx"));
-        let _building = self.hold(&format!("template-{bytes}")).await;
+        let path = self.vms.cache.join("templates").join(format!("ext4-{TEMPLATE_FORMAT}-{bytes}.vhdx"));
+        let _building = self.vms.hold(&format!("template-{bytes}")).await;
         if path.exists() {
             return Ok(path);
         }
-        let work = tempfile::Builder::new()
-            .prefix("template-")
-            .tempdir_in(self.cache.join("work"))
-            .map_err(io_failure("making a work directory"))?;
+        let work =
+            tempfile::Builder::new().prefix("template-").tempdir_in(&self.work).map_err(HYPERV.io_failure("making a work directory"))?;
         let built = work.path().join("empty.vhdx");
         let console = self.build_ext4(work.path(), &built, bytes, None).await?;
         self.copy_back(&built, &path, &console).await?;
@@ -497,10 +428,7 @@ impl HyperV {
     /// removed. Answers the builder's console.
     async fn build_ext4(&self, work: &Path, target: &Path, bytes: u64, tar: Option<(&Path, u64)>) -> Result<String> {
         self.kernel_unchanged().await?;
-        // The builder makes every base: it must still be the file pinned.
-        let pinned = self.settings.builder.as_ref().expect("parse requires a builder");
-        vm::check_digest(&pinned.path, &pinned.sha256).await?;
-        let builder = pinned.path.as_path();
+        let builder = self.settings.builder.as_ref().expect("parse requires a builder").path.as_path();
         let (to, size) = (target.to_owned(), bytes);
         blocking("making the builder's target disk", move || vhdx::empty(&to, size)).await?;
         let tar_disk = match tar {
@@ -516,10 +444,7 @@ impl HyperV {
             }
             None => None,
         };
-        let mut suffix = [0u8; 6];
-        getrandom::fill(&mut suffix)
-            .map_err(|e| ProtocolError::Internal { reason: "no random source".into(), provider_error: e.to_string() })?;
-        let system = format!("{}{}", self.builder_prefix(), suffix.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let system = format!("{}{}", self.builder_prefix(), uuid::Uuid::new_v4().simple());
         let console = console_pipe(&system);
         let command_line = drydock_init::builder::Job { inodes: tar.map(|(_, inodes)| inodes) }.command_line();
         let mut drives = vec![document::Drive { path: target, read_only: false }];
@@ -534,13 +459,11 @@ impl HyperV {
             drives,
             agent: None,
             console: &console,
-            restore: None,
             // Ended by HCS when this process lets go of it, however it does.
             outlives_handle: false,
         };
         let document = vm.document().to_string();
         let granted: Vec<&Path> = [self.kernel.as_path(), builder, target].into_iter().chain(tar_disk.as_deref()).collect();
-        let _running = Running::new(&system);
         let ran = match granted.iter().try_for_each(|path| hcs::grant(&system, path)) {
             Ok(()) => self.run_builder(&system, &document, &console).await,
             Err(error) => Err(BuildFailure::new(BuildStep::Boot, format!("granting the builder its files: {error}"), "")),
@@ -602,7 +525,7 @@ impl HyperV {
         };
         let ran = tokio::time::timeout(Self::seconds(self.settings.build_seconds), run).await;
         if let Ok(Some(handle)) = hcs::System::open(system)
-            && let Err(error) = handle.terminate(Self::seconds(self.settings.terminate_seconds)).await
+            && let Err(error) = handle.terminate(Self::seconds(self.settings.operation_seconds)).await
         {
             // Already stopped, or gone with its last handle.
             tracing::debug!(%system, %error, "terminating a builder VM");
@@ -628,68 +551,22 @@ impl HyperV {
         stored.await.map_err(|e| BuildFailure::new(BuildStep::CopyBack, format!("storing {}: {e}", to.display()), console).error())
     }
 
-    /// Refuses a kernel that changed since configure checked it, which every
-    /// row reports: a VM boots, restores and builds under that one only.
     async fn kernel_unchanged(&self) -> Result<()> {
-        let kernel = self.settings.kernel.as_ref().expect("configure requires a kernel");
-        if check_kernel(kernel).await? != self.kernel_identity {
-            return Err(refused(format!(
-                "the kernel {} or the configuration beside it changed since this instance was configured",
-                kernel.path.display()
-            )));
-        }
-        Ok(())
-    }
-
-    /// Clears `work` of what a process that ended mid-build or
-    /// mid-provision left; the builders it ran are ended already. An entry
-    /// changed since this process first configured an instance is in flight
-    /// here, as after a reconfigure, and stays. A cache belongs to one
-    /// drydock-host at a time (its compute systems' owner is the cache's), so
-    /// no other process's work is here.
-    async fn clear_work(&self) {
-        let Ok(mut entries) = tokio::fs::read_dir(self.cache.join("work")).await else { return };
-        let since = *FIRST_CONFIGURED.get_or_init(SystemTime::now);
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            match entry.metadata().await.and_then(|m| m.modified()) {
-                Ok(changed) if changed < since => {}
-                _ => continue,
-            }
-            let removed = match entry.file_type().await {
-                Ok(kind) if kind.is_dir() => tokio::fs::remove_dir_all(&path).await,
-                _ => tokio::fs::remove_file(&path).await,
-            };
-            if let Err(error) = removed {
-                tracing::warn!(path = %path.display(), %error, "cannot clear a left-behind work file");
-            }
-        }
+        kernel_unchanged(self.settings.kernel.as_ref().expect("configure requires a kernel"), &self.kernel_identity).await
     }
 
     /// The compute system document of the VM `id`.
-    fn document(&self, id: &str, size: &Size, restore: bool) -> Result<serde_json::Value> {
-        let dir = self.dir(id);
-        let guest = Config {
-            hostname: id.to_owned(),
-            vsock_port: self.settings.vsock_port,
-            upper: "/dev/sdb".into(),
-            data: "/dev/sdc".into(),
-            binds: vec![
-                Bind { source: "home".into(), target: "/home".into() },
-                Bind { source: "workspace".into(), target: "/workspace".into() },
-            ],
-            path: AGENT_PATH.into(),
-            nofile: self.settings.nofile,
-            capabilities: !((1 << CAP_SYS_MODULE) | (1 << CAP_SYS_BOOT)),
-        };
+    fn document(&self, id: &str, size: &Size) -> Result<serde_json::Value> {
+        let dir = self.vms.dir(id);
+        let guest = guest_config(id, self.settings.vsock_port, self.settings.nofile, "/dev/sdb", "/dev/sdc");
         let command_line = guest.command_line(Boot::HyperV).map_err(|e| refused(format!("the guest's kernel command line: {e}")))?;
-        let account = rigging_process::current_user_sid().map_err(io_failure("reading this account's SID"))?;
+        let account = rigging_process::current_user_sid().map_err(HYPERV.io_failure("reading this account's SID"))?;
         let (root, writable, data) = (dir.join(ROOT), dir.join(WRITABLE), dir.join(DATA));
         let console = self.console(id);
         let vm = document::Vm {
             owner: &self.owner,
             kernel: &self.kernel,
-            initrd: self.settings.initrd.as_deref(),
+            initrd: None,
             command_line: &command_line,
             // Whole, 1 to 64: provision checked, so the casts are exact.
             cpus: size.cpus as u32,
@@ -702,7 +579,6 @@ impl HyperV {
             ],
             agent: Some(document::AgentService { port: self.settings.vsock_port, account: &account }),
             console: &console,
-            restore: restore.then(|| dir.join(SAVED)),
             // The VM outlives drydock-host: a restart finds it again.
             outlives_handle: true,
         };
@@ -713,9 +589,9 @@ impl HyperV {
     /// restoring its saved state when `restore`; adopts it once it runs.
     async fn boot(&self, id: &str, restore: bool) -> Result<()> {
         self.kernel_unchanged().await?;
-        let dir = self.dir(id);
+        let dir = self.vms.dir(id);
         let mut document: serde_json::Value = serde_json::from_slice(
-            &tokio::fs::read(dir.join(DOCUMENT)).await.map_err(io_failure(format!("reading the document of {id}")))?,
+            &tokio::fs::read(dir.join(DOCUMENT)).await.map_err(HYPERV.io_failure(format!("reading the document of {id}")))?,
         )
         .map_err(|_| HYPERV.incomplete("the stored document"))?;
         if restore {
@@ -748,7 +624,7 @@ impl HyperV {
             None => hcs::System::open(&self.system_id(id)).ok().flatten().map(Arc::new),
         };
         if let Some(system) = system
-            && let Err(error) = system.terminate(Self::seconds(self.settings.terminate_seconds)).await
+            && let Err(error) = system.terminate(Self::seconds(self.settings.operation_seconds)).await
         {
             // Already stopped, or gone: what follows does not depend on it.
             tracing::debug!(%id, %error, "terminating a Hyper-V VM");
@@ -759,7 +635,7 @@ impl HyperV {
     /// Every file provision grants the VM: the shared ones, its drives and
     /// its directory.
     fn granted(&self, id: &str, record: &Record) -> Vec<PathBuf> {
-        let dir = self.dir(id);
+        let dir = self.vms.dir(id);
         record.shared.iter().cloned().chain([ROOT, WRITABLE, DATA].map(|name| dir.join(name))).chain([dir]).collect()
     }
     /// Takes back every grant provision made, as far as HCS lets it.
@@ -772,18 +648,18 @@ impl HyperV {
     }
 
     /// What `refresh_readiness` checks: HCS for this account, and the
-    /// kernel, the builder's initramfs and any initrd being files.
+    /// kernel and the builder's initramfs being files.
     async fn check_host(&self) -> std::result::Result<(), String> {
         let account = rigging_process::current_user_sid().unwrap_or_else(|_| "this account".into());
         let loaded = hcs::loaded();
         let listed = match &loaded {
-            Ok(()) => hcs::probe(&document::owned_by(&self.owner).to_string(), Self::seconds(self.settings.query_seconds)).await?,
+            Ok(()) => hcs::probe(&document::owned_by(&self.owner).to_string(), Self::seconds(self.settings.operation_seconds)).await?,
             Err(_) => 0,
         };
         if let Some(reason) = host::refusal(loaded.as_ref().map(drop).map_err(String::as_str), listed, &account) {
             return Err(reason);
         }
-        for file in std::iter::once(&self.kernel).chain(self.settings.builder.as_ref().map(|b| &b.path)).chain(&self.settings.initrd) {
+        for file in std::iter::once(&self.kernel).chain(self.settings.builder.as_ref().map(|b| &b.path)) {
             if !file.is_file() {
                 return Err(format!("{} is not a file", file.display()));
             }
@@ -856,7 +732,7 @@ impl Provider for HyperV {
     async fn prepare(&self, r: PrepareRequest, _: &Credentials) -> Result<Prepared> {
         let (_, platform) = check_prepare(HYPERV, &r, &[ImageRouteKind::RegistryPull], &platform())?;
         let id = content_name("hv-base-", 24, &[&r.image_digest, &platform.to_string(), BASE_FORMAT]);
-        let base = self.cache.join("bases").join(format!("{id}.vhdx"));
+        let base = self.vms.cache.join("bases").join(format!("{id}.vhdx"));
         let prepared = Prepared {
             provider: self.name.clone(),
             id,
@@ -864,14 +740,12 @@ impl Provider for HyperV {
             image_digest: r.image_digest.clone(),
             tools_digest: r.tools_digest.clone(),
         };
-        let _building = self.hold(&prepared.id).await;
+        let _building = self.vms.hold(&prepared.id).await;
         if base.exists() {
             return Ok(prepared);
         }
-        let work = tempfile::Builder::new()
-            .prefix("prepare-")
-            .tempdir_in(self.cache.join("work"))
-            .map_err(io_failure("making a work directory"))?;
+        let work =
+            tempfile::Builder::new().prefix("prepare-").tempdir_in(&self.work).map_err(HYPERV.io_failure("making a work directory"))?;
         let build =
             vm::BaseBuild { http: self.http.clone(), vendor: "Hyper-V", unpacked_bytes: self.settings.unpacked_bytes, work: work.path() };
         let flat = vm::flatten_base(build, &r, &platform).await?;
@@ -886,42 +760,21 @@ impl Provider for HyperV {
     /// Answers once HCS says it started.
     async fn provision(&self, r: ProvisionRequest, _: &Credentials) -> ProvisionResult {
         let prepared = &r.prepared;
-        let base = self.cache.join("bases").join(format!("{}.vhdx", prepared.id));
-        if prepared.provider != self.name || prepared.platform != platform() || !base.is_file() {
-            return Err(refused("unknown prepared form: prepare it on this Hyper-V instance first").into());
-        }
-        match &r.egress {
-            EgressRequest::DenyAll { direct } if direct.is_empty() => {}
-            EgressRequest::DenyAll { .. } => {
-                return Err(refused("a Hyper-V vessel has no network adapter, so it reaches no destination directly; ask for none and capture egress through the agent").into());
-            }
-            EgressRequest::Open => {
-                return Err(refused("a Hyper-V vessel has no network adapter, so its egress cannot be open; ask for deny-all and capture egress through the agent").into());
-            }
-        }
-        if !r.mounts.is_empty() {
-            return Err(refused("the Hyper-V module mounts no storage").into());
-        }
+        let base = self.vms.cache.join("bases").join(format!("{}.vhdx", prepared.id));
+        let disk = self.vms.preflight(&self.name, &r, &base, &SIZES, "network adapter")?;
         let size = &r.size;
-        let whole_cpus = size.cpus.is_finite() && size.cpus.fract() == 0.0 && (1.0..=MAX_CPUS).contains(&size.cpus);
-        let memory = size.memory_bytes >= 256 * MIB && size.memory_bytes.is_multiple_of(2 * MIB);
-        let disk = size.disk_bytes.filter(|d| *d >= 64 * MIB && d.is_multiple_of(MIB));
-        let (true, true, Some(disk)) = (whole_cpus, memory, disk) else {
-            return Err(refused("Hyper-V vessel size: 1 to 64 whole vCPUs, at least 256 MiB of memory in steps of 2 MiB, and at least 64 MiB of disk (the data drive) in whole MiB").into());
-        };
-        let id = environment_id(&r.label);
-        let _changing = self.hold(&id).await;
-        match self.record(&id).await {
+        let id = self.vms.environment_id(&r.label);
+        let _changing = self.vms.hold(&id).await;
+        match self.vms.record::<Record>(&id).await {
             Ok(record) if record.label == r.label => return Ok(Provisioned::Existing(self.find(&id).await?)),
             Ok(_) => return Err(refused(format!("label {:?} collides with the id of another VM; use a different label", r.label)).into()),
             Err(ProtocolError::NotFound { .. }) => {}
             Err(error) => return Err(error.into()),
         }
         let (writable_template, data_template) = (self.template(self.settings.writable_bytes).await?, self.template(disk).await?);
-        let dir = self.dir(&id);
+        let dir = self.vms.dir(&id);
         let system = self.system_id(&id);
-        let shared: Vec<PathBuf> =
-            [&self.kernel, &base, &writable_template, &data_template].into_iter().cloned().chain(self.settings.initrd.clone()).collect();
+        let shared: Vec<PathBuf> = [&self.kernel, &base, &writable_template, &data_template].into_iter().cloned().collect();
         let record = Record {
             label: r.label.clone(),
             size: size.clone(),
@@ -932,22 +785,26 @@ impl Provider for HyperV {
         };
         // Made in `work/` and moved into `vms/` whole, record included: a
         // directory in `vms/` is always a VM, which readopt relies on.
-        let staging = self.cache.join("work").join(&id);
+        let staging = self.work.join(&id);
         let made = async {
             match tokio::fs::remove_dir_all(&staging).await {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_failure("clearing a stale staging directory")(e)),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(HYPERV.io_failure("clearing a stale staging directory")(e));
+                }
                 _ => {}
             }
-            tokio::fs::create_dir(&staging).await.map_err(io_failure(format!("making {}", staging.display())))?;
+            tokio::fs::create_dir(&staging).await.map_err(HYPERV.io_failure(format!("making {}", staging.display())))?;
             let drives = [(base.clone(), ROOT), (writable_template, WRITABLE), (data_template, DATA)]
                 .map(|(parent, name)| (parent, staging.join(name)));
             blocking("making the VM's drives", move || drives.iter().try_for_each(|(parent, child)| vhdx::differencing(parent, child)))
                 .await?;
             // The document names the drives where they will be, in `vms/<id>/`.
-            let document = self.document(&id, size, false)?;
-            write_whole(&staging.join(DOCUMENT), serde_json::to_vec_pretty(&document).expect("document serializes")).await?;
-            write_whole(&staging.join(RECORD), serde_json::to_vec(&record).expect("record serializes")).await?;
-            tokio::fs::rename(&staging, &dir).await.map_err(io_failure(format!("moving the VM into {}", dir.display())))?;
+            let document = self.document(&id, size)?;
+            tokio::fs::write(staging.join(DOCUMENT), serde_json::to_vec_pretty(&document).expect("document serializes"))
+                .await
+                .map_err(HYPERV.io_failure("writing the document"))?;
+            self.vms.write_record(&staging, &record).await?;
+            tokio::fs::rename(&staging, &dir).await.map_err(HYPERV.io_failure(format!("moving the VM into {}", dir.display())))?;
             // The worker opens the kernel, the parents and the drives, and
             // writes its saved state into the directory.
             self.granted(&id, &record).iter().try_for_each(|path| hcs::grant(&system, path))
@@ -963,19 +820,10 @@ impl Provider for HyperV {
         self.find(&id).await.map(Provisioned::Created).map_err(left)
     }
     async fn list(&self, _: &Credentials) -> Result<Vec<Environment>> {
-        let mut entries = tokio::fs::read_dir(self.cache.join("vms")).await.map_err(io_failure("listing VMs"))?;
         let mut found = Vec::new();
-        while let Some(entry) = entries.next_entry().await.map_err(io_failure("listing VMs"))? {
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if !valid_id(&id) {
-                continue;
-            }
-            // Being made or removed; or unreadable, until the next restart quarantines it.
-            if let Ok(record) = self.record(&id).await {
-                found.push(self.environment(&id, record).await);
-            }
+        for (id, record) in self.vms.listed::<Record>().await? {
+            found.push(self.environment(&id, record).await);
         }
-        found.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(found)
     }
     async fn inspect(&self, id: &str, _: &Credentials) -> Result<Environment> {
@@ -985,28 +833,25 @@ impl Provider for HyperV {
     /// taken back, then its directory removed: its drives, data drive
     /// included, and any saved state.
     async fn destroy(&self, id: &str, _: &Credentials) -> Result<()> {
-        if !valid_id(id) {
+        if !self.vms.valid_id(id) {
             return Ok(());
         }
-        let _changing = self.hold(id).await;
+        let _changing = self.vms.hold(id).await;
         self.end(id).await;
-        if let Ok(record) = self.record(id).await {
+        if let Ok(record) = self.vms.record::<Record>(id).await {
             self.revoke_all(id, &record);
         }
-        match tokio::fs::remove_dir_all(self.dir(id)).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_failure(format!("removing {id}"))(e)),
+        match tokio::fs::remove_dir_all(self.vms.dir(id)).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(HYPERV.io_failure(format!("removing {id}"))(e)),
             _ => Ok(()),
         }
     }
     async fn reach(&self, id: &str, _: &Credentials) -> Result<Reach> {
-        if !valid_id(id) || !self.dir(id).join(RECORD).exists() {
-            return Err(not_found());
-        }
-        Ok(Reach::relay(&self.name, id))
+        self.vms.reach(&self.name, id)
     }
     /// A Hyper-V socket to the agent's vsock port in the running VM.
     async fn relay(&self, id: &str, _: &Credentials) -> Result<ByteStream> {
-        if !valid_id(id) {
+        if !self.vms.valid_id(id) {
             return Err(not_found());
         }
         let Some((State::Running, _, runtime)) = self.live_state(id) else {
@@ -1026,12 +871,12 @@ impl Provider for HyperV {
 #[async_trait]
 impl Pause for HyperV {
     async fn pause(&self, id: &str, _: &Credentials) -> Result<ResumeToken> {
-        let _changing = self.hold(id).await;
+        let _changing = self.vms.hold(id).await;
         self.find(id).await?;
         let Some((State::Running, system, _)) = self.live_state(id) else {
             return Err(refused(format!("{id} is not running")));
         };
-        system.pause(Self::seconds(self.settings.pause_seconds)).await?;
+        system.pause(Self::seconds(self.settings.operation_seconds)).await?;
         self.set_state(id, State::Paused);
         Ok(self.token(id))
     }
@@ -1043,7 +888,7 @@ impl SuspendResume for HyperV {
     /// system terminated: nothing of the VM runs, and the saved state is the
     /// suspended vessel's storage.
     async fn suspend(&self, id: &str, _: &Credentials) -> Result<ResumeToken> {
-        let _changing = self.hold(id).await;
+        let _changing = self.vms.hold(id).await;
         self.find(id).await?;
         let running = matches!(self.live_state(id), Some((State::Running, ..)));
         if self.suspended(id) && !running {
@@ -1057,14 +902,16 @@ impl SuspendResume for HyperV {
             Some((State::Paused, system, _)) => (false, system),
             _ => return Err(refused(format!("{id} is not running, so there is nothing to save"))),
         };
-        let dir = self.dir(id);
+        let dir = self.vms.dir(id);
         // A marker a resume could not remove describes a state this VM has left.
         match tokio::fs::remove_file(dir.join(SAVED_COMPLETE)).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_failure("removing a stale saved state's marker")(e)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(HYPERV.io_failure("removing a stale saved state's marker")(e));
+            }
             _ => {}
         }
         if was_running {
-            system.pause(Self::seconds(self.settings.pause_seconds)).await?;
+            system.pause(Self::seconds(self.settings.operation_seconds)).await?;
             self.set_state(id, State::Paused);
         }
         let options = document::save_options(&dir.join(SAVED)).to_string();
@@ -1076,7 +923,7 @@ impl SuspendResume for HyperV {
             // below until destroy. No marker is written, so the VM is not
             // reported suspended.
             if was_running {
-                match system.resume(Self::seconds(self.settings.pause_seconds)).await {
+                match system.resume(Self::seconds(self.settings.operation_seconds)).await {
                     Ok(()) => self.set_state(id, State::Running),
                     Err(resume_error) => {
                         tracing::warn!(%id, error = %resume_error, "a VM whose save failed could not be resumed; it stays paused")
@@ -1086,7 +933,7 @@ impl SuspendResume for HyperV {
             let _ = tokio::fs::remove_file(dir.join(SAVED)).await;
             return Err(error);
         }
-        tokio::fs::write(dir.join(SAVED_COMPLETE), b"").await.map_err(io_failure("marking the saved state whole"))?;
+        tokio::fs::write(dir.join(SAVED_COMPLETE), b"").await.map_err(HYPERV.io_failure("marking the saved state whole"))?;
         let _ = tokio::fs::remove_file(dir.join(EXIT)).await;
         self.end(id).await;
         Ok(self.token(id))
@@ -1097,9 +944,9 @@ impl SuspendResume for HyperV {
         if token != self.token(id) {
             return Err(refused("invalid resume token for this provider/environment"));
         }
-        let _changing = self.hold(id).await;
+        let _changing = self.vms.hold(id).await;
         self.find(id).await?;
-        let dir = self.dir(id);
+        let dir = self.vms.dir(id);
         match self.live_state(id) {
             Some((State::Paused, system, _)) => {
                 // A save left by a suspend that could not end the compute
@@ -1113,7 +960,7 @@ impl SuspendResume for HyperV {
                         _ => {}
                     }
                 }
-                system.resume(Self::seconds(self.settings.pause_seconds)).await?;
+                system.resume(Self::seconds(self.settings.operation_seconds)).await?;
                 self.set_state(id, State::Running);
                 Ok(())
             }

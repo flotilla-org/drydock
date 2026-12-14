@@ -15,6 +15,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
+use uuid::Uuid;
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
@@ -33,16 +34,16 @@ const METADATA_OFFSET: u64 = 2 * MIB;
 const METADATA_LENGTH: u64 = MIB;
 const BAT_OFFSET: u64 = 3 * MIB;
 
-const BAT_REGION: &str = "2DC27766-F623-4200-9D64-115E9BFD4A08";
-const METADATA_REGION: &str = "8B7CA206-4790-4B9A-B8FE-575F050F886E";
-const FILE_PARAMETERS: &str = "CAA16737-FA36-4D43-B3B6-33F0AA44E76B";
-const VIRTUAL_DISK_SIZE: &str = "2FA54224-CD1B-4876-B211-5DBED83BF4B8";
-const VIRTUAL_DISK_ID: &str = "BECA12AB-B2E6-4523-93EF-C309E000C746";
-const LOGICAL_SECTOR_SIZE: &str = "8141BF1D-A96F-4709-BA47-F233A8FAAB5F";
-const PHYSICAL_SECTOR_SIZE: &str = "CDA348C7-445D-4471-9CC9-E9885251C556";
-const PARENT_LOCATOR: &str = "A8D35F2D-B30B-454D-ABF7-D3D84834AB0C";
+const BAT_REGION: Uuid = Uuid::from_u128(0x2DC27766_F623_4200_9D64_115E9BFD4A08);
+const METADATA_REGION: Uuid = Uuid::from_u128(0x8B7CA206_4790_4B9A_B8FE_575F050F886E);
+const FILE_PARAMETERS: Uuid = Uuid::from_u128(0xCAA16737_FA36_4D43_B3B6_33F0AA44E76B);
+const VIRTUAL_DISK_SIZE: Uuid = Uuid::from_u128(0x2FA54224_CD1B_4876_B211_5DBED83BF4B8);
+const VIRTUAL_DISK_ID: Uuid = Uuid::from_u128(0xBECA12AB_B2E6_4523_93EF_C309E000C746);
+const LOGICAL_SECTOR_SIZE: Uuid = Uuid::from_u128(0x8141BF1D_A96F_4709_BA47_F233A8FAAB5F);
+const PHYSICAL_SECTOR_SIZE: Uuid = Uuid::from_u128(0xCDA348C7_445D_4471_9CC9_E9885251C556);
+const PARENT_LOCATOR: Uuid = Uuid::from_u128(0xA8D35F2D_B30B_454D_ABF7_D3D84834AB0C);
 /// The locator type naming a VHDX parent.
-const VHDX_PARENT: &str = "B04AEFB7-D19E-4A81-B789-25B8E9445913";
+const VHDX_PARENT: Uuid = Uuid::from_u128(0xB04AEFB7_D19E_4A81_B789_25B8E9445913);
 
 const PAYLOAD_ZERO: u64 = 2;
 const PAYLOAD_FULLY_PRESENT: u64 = 6;
@@ -55,48 +56,13 @@ fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
 
-/// A GUID in its on-disk form: the first three fields little-endian.
-fn guid(text: &str) -> [u8; 16] {
-    let hex: String = text.chars().filter(|c| *c != '-').collect();
-    let n = u128::from_str_radix(&hex, 16).expect("a constant GUID");
-    let mut bytes = n.to_be_bytes();
-    bytes[0..4].reverse();
-    bytes[4..6].reverse();
-    bytes[6..8].reverse();
-    bytes
-}
 /// A GUID as Windows writes it: braced, upper-case.
-fn guid_text(bytes: &[u8; 16]) -> String {
-    let mut be = *bytes;
-    be[0..4].reverse();
-    be[4..6].reverse();
-    be[6..8].reverse();
-    let hex = format!("{:032X}", u128::from_be_bytes(be));
-    format!("{{{}-{}-{}-{}-{}}}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
-}
-fn random_guid() -> io::Result<[u8; 16]> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|e| io::Error::other(format!("no random source: {e}")))?;
-    // Version 4, variant 1, in the on-disk field order.
-    bytes[7] = (bytes[7] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(bytes)
-}
-
-/// CRC-32C (Castagnoli), reflected, as every VHDX checksum is.
-fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for byte in data {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
-        }
-    }
-    !crc
+fn guid_text(guid: Uuid) -> String {
+    format!("{:X}", guid.braced())
 }
 /// `block` with its checksum at `at` set over the whole of it.
 fn checksummed(mut block: Vec<u8>, at: usize) -> Vec<u8> {
-    let crc = crc32c(&block);
+    let crc = crc32c::crc32c(&block);
     block[at..at + 4].copy_from_slice(&crc.to_le_bytes());
     block
 }
@@ -109,7 +75,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 
 /// What a child needs of its parent.
 struct Parent {
-    data_write: [u8; 16],
+    data_write: Uuid,
     size: u64,
 }
 
@@ -140,12 +106,12 @@ impl Layout {
         BAT_OFFSET + self.bat_length()
     }
 
-    fn header(&self, sequence: u64, file_write: [u8; 16], data_write: [u8; 16]) -> Vec<u8> {
+    fn header(&self, sequence: u64, file_write: Uuid, data_write: Uuid) -> Vec<u8> {
         let mut header = vec![0u8; 4 * KIB as usize];
         header[0..4].copy_from_slice(b"head");
         header[8..16].copy_from_slice(&sequence.to_le_bytes());
-        header[16..32].copy_from_slice(&file_write);
-        header[32..48].copy_from_slice(&data_write);
+        header[16..32].copy_from_slice(&file_write.to_bytes_le());
+        header[32..48].copy_from_slice(&data_write.to_bytes_le());
         // LogGuid (48..64) zero: the log is empty. LogVersion 0, Version 1.
         header[66..68].copy_from_slice(&1u16.to_le_bytes());
         header[68..72].copy_from_slice(&(LOG_LENGTH as u32).to_le_bytes());
@@ -159,7 +125,7 @@ impl Layout {
         let regions = [(BAT_REGION, BAT_OFFSET, self.bat_length()), (METADATA_REGION, METADATA_OFFSET, METADATA_LENGTH)];
         for (n, (id, offset, length)) in regions.into_iter().enumerate() {
             let at = 16 + 32 * n;
-            table[at..at + 16].copy_from_slice(&guid(id));
+            table[at..at + 16].copy_from_slice(&id.to_bytes_le());
             table[at + 16..at + 24].copy_from_slice(&offset.to_le_bytes());
             table[at + 24..at + 28].copy_from_slice(&(length as u32).to_le_bytes());
             // Required: a reader that does not know the region must refuse the file.
@@ -167,12 +133,12 @@ impl Layout {
         }
         checksummed(table, 4)
     }
-    fn metadata(&self, disk_id: [u8; 16]) -> Vec<u8> {
+    fn metadata(&self, disk_id: Uuid) -> Vec<u8> {
         let flags = if self.parent.is_some() { HAS_PARENT } else { 0 };
-        let mut items: Vec<(&str, u32, Vec<u8>)> = vec![
+        let mut items: Vec<(Uuid, u32, Vec<u8>)> = vec![
             (FILE_PARAMETERS, IS_REQUIRED, [(BLOCK as u32).to_le_bytes(), flags.to_le_bytes()].concat()),
             (VIRTUAL_DISK_SIZE, IS_VIRTUAL_DISK | IS_REQUIRED, self.size.to_le_bytes().to_vec()),
-            (VIRTUAL_DISK_ID, IS_VIRTUAL_DISK | IS_REQUIRED, disk_id.to_vec()),
+            (VIRTUAL_DISK_ID, IS_VIRTUAL_DISK | IS_REQUIRED, disk_id.to_bytes_le().to_vec()),
             (LOGICAL_SECTOR_SIZE, IS_VIRTUAL_DISK | IS_REQUIRED, LOGICAL_SECTOR.to_le_bytes().to_vec()),
             (PHYSICAL_SECTOR_SIZE, IS_VIRTUAL_DISK | IS_REQUIRED, PHYSICAL_SECTOR.to_le_bytes().to_vec()),
         ];
@@ -180,7 +146,7 @@ impl Layout {
             items.push((
                 PARENT_LOCATOR,
                 IS_REQUIRED,
-                locator(&[("parent_linkage", &guid_text(&parent.data_write)), ("absolute_win32_path", path)]),
+                locator(&[("parent_linkage", &guid_text(parent.data_write)), ("absolute_win32_path", path)]),
             ));
         }
         let mut region = vec![0u8; METADATA_LENGTH as usize];
@@ -190,7 +156,7 @@ impl Layout {
         let mut offset = 64 * KIB as usize;
         for (n, (id, flags, data)) in items.iter().enumerate() {
             let at = 32 + 32 * n;
-            region[at..at + 16].copy_from_slice(&guid(id));
+            region[at..at + 16].copy_from_slice(&id.to_bytes_le());
             region[at + 16..at + 20].copy_from_slice(&(offset as u32).to_le_bytes());
             region[at + 20..at + 24].copy_from_slice(&(data.len() as u32).to_le_bytes());
             region[at + 24..at + 28].copy_from_slice(&flags.to_le_bytes());
@@ -207,7 +173,7 @@ impl Layout {
         let mut identifier = b"vhdxfile".to_vec();
         identifier.extend("drydock".encode_utf16().flat_map(u16::to_le_bytes));
         file.write_all(&identifier)?;
-        let (file_write, data_write) = (random_guid()?, random_guid()?);
+        let (file_write, data_write) = (Uuid::new_v4(), Uuid::new_v4());
         for (sequence, at) in HEADERS.into_iter().enumerate() {
             file.seek(SeekFrom::Start(at))?;
             file.write_all(&self.header(sequence as u64, file_write, data_write))?;
@@ -217,7 +183,7 @@ impl Layout {
             file.write_all(&self.region_table())?;
         }
         file.seek(SeekFrom::Start(METADATA_OFFSET))?;
-        file.write_all(&self.metadata(random_guid()?))?;
+        file.write_all(&self.metadata(Uuid::new_v4()))?;
         let bat = blocks(&mut file, self.payload())?;
         file.seek(SeekFrom::Start(BAT_OFFSET))?;
         let bytes: Vec<u8> = bat.iter().flat_map(|e| e.to_le_bytes()).collect();
@@ -232,7 +198,7 @@ impl Layout {
 /// A parent locator: its type, then key and value offsets into the UTF-16 text after them.
 fn locator(pairs: &[(&str, &str)]) -> Vec<u8> {
     let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
-    let mut head = guid(VHDX_PARENT).to_vec();
+    let mut head = VHDX_PARENT.to_bytes_le().to_vec();
     head.extend(0u16.to_le_bytes());
     head.extend((pairs.len() as u16).to_le_bytes());
     let mut text = Vec::new();
@@ -330,30 +296,30 @@ fn read_parent(path: &Path) -> io::Result<Parent> {
         let header = &head[at as usize..(at + 4 * KIB) as usize];
         let mut zeroed = header.to_vec();
         zeroed[4..8].fill(0);
-        (&header[0..4] == b"head" && crc32c(&zeroed) == u32_at(header, 4)).then(|| (u64_at(header, 8), header))
+        (&header[0..4] == b"head" && crc32c::crc32c(&zeroed) == u32_at(header, 4)).then(|| (u64_at(header, 8), header))
     };
     let (_, header) = HEADERS
         .into_iter()
         .filter_map(valid)
         .max_by_key(|(sequence, _)| *sequence)
         .ok_or_else(|| invalid(format!("{} has no valid header", path.display())))?;
-    let data_write: [u8; 16] = header[32..48].try_into().expect("16 bytes");
+    let data_write = Uuid::from_bytes_le(header[32..48].try_into().expect("16 bytes"));
     if header[48..64].iter().any(|b| *b != 0) {
         return Err(invalid(format!("{} has a log to replay; open it in Hyper-V once, or make it again", path.display())));
     }
     let table = &head[REGION_TABLES[0] as usize..];
     let metadata = (0..u32_at(table, 8).min(2047) as usize)
         .map(|n| &table[16 + 32 * n..48 + 32 * n])
-        .find(|entry| entry[0..16] == guid(METADATA_REGION))
+        .find(|entry| entry[0..16] == METADATA_REGION.to_bytes_le())
         .map(|entry| (u64_at(entry, 16), u32_at(entry, 24) as usize))
         .ok_or_else(|| invalid(format!("{} has no metadata region", path.display())))?;
     let mut region = vec![0u8; metadata.1];
     file.seek(SeekFrom::Start(metadata.0))?;
     file.read_exact(&mut region)?;
-    let item = |id: &str| {
+    let item = |id: Uuid| {
         (0..usize::from(u16::from_le_bytes([region[10], region[11]])))
             .map(|n| &region[32 + 32 * n..64 + 32 * n])
-            .find(|entry| entry[0..16] == guid(id))
+            .find(|entry| entry[0..16] == id.to_bytes_le())
             .map(|entry| &region[u32_at(entry, 16) as usize..][..u32_at(entry, 20) as usize])
     };
     let size = item(VIRTUAL_DISK_SIZE).filter(|i| i.len() == 8).map(|i| u64_at(i, 0));
@@ -433,7 +399,7 @@ mod tests {
             bytes.windows(utf16.len()).any(|w| w == utf16)
         };
         let parent = read_parent(&base).unwrap();
-        assert!(named(&guid_text(&parent.data_write)), "the child's locator names the parent's data identity");
+        assert!(named(&guid_text(parent.data_write)), "the child's locator names the parent's data identity");
         assert!(named(std::path::absolute(&base).unwrap().to_str().unwrap()), "the child's locator names the parent's path");
     }
 

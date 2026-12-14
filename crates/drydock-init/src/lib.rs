@@ -355,55 +355,47 @@ pub mod builder {
         arguments
     }
 
-    /// Where in its run the builder failed.
+    /// The step of making a filesystem in a builder VM that failed. The
+    /// guest names boot or mke2fs on its console; the host adds the copy back.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Stage {
-        /// Readying the guest: its mounts, its job and its drives.
-        Start,
-        /// Making the filesystem: mke2fs and its input.
-        Make,
+    pub enum Step {
+        /// Never as far as mke2fs: the VM, its kernel and initramfs, or the
+        /// guest's mounts and drives.
+        Boot,
+        /// mke2fs in the guest, or the guest stopping while it ran.
+        Mke2fs,
+        /// Taking the made disk back: checking it and storing it.
+        CopyBack,
     }
-    impl Stage {
-        fn name(self) -> &'static str {
-            match self {
-                Self::Start => "start",
-                Self::Make => "make",
-            }
+    impl std::fmt::Display for Step {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(match self {
+                Self::Boot => "boot",
+                Self::Mke2fs => "mke2fs",
+                Self::CopyBack => "copy back",
+            })
         }
     }
-    /// The console line saying the builder failed at `stage`.
-    pub fn failed(stage: Stage, reason: &str) -> String {
-        format!("{FAILED}{}: {reason}", stage.name())
+    /// The console line saying the builder failed at `step`.
+    pub fn failed(step: Step, reason: &str) -> String {
+        format!("{FAILED}{step}: {reason}")
     }
 
-    /// How a builder's run went, by what it printed on its console.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum Outcome {
-        /// It never said it started: the kernel or the initramfs failed.
-        NotStarted,
-        /// It started and said nothing more: it stopped on the way.
-        Unfinished,
-        Failed {
-            stage: Stage,
-            reason: String,
-        },
-        Made,
-    }
-    /// The outcome the console's last builder line states.
-    pub fn outcome(console: &str) -> Outcome {
-        let mut outcome = Outcome::NotStarted;
+    /// How a builder's run went, by the last builder line on its console:
+    /// made, or the step that failed and why.
+    pub fn outcome(console: &str) -> Result<(), (Step, String)> {
+        let mut outcome = Err((Step::Boot, "the builder never started (its kernel or initramfs failed)".to_owned()));
         for line in console.lines().map(|l| l.trim_end_matches('\r')) {
             if line == STARTED {
-                outcome = Outcome::Unfinished;
+                outcome = Err((Step::Mke2fs, "the builder stopped before saying how mke2fs went".to_owned()));
             } else if line == MADE {
-                outcome = Outcome::Made;
+                outcome = Ok(());
             } else if let Some(failure) = line.strip_prefix(FAILED) {
-                let (stage, reason) = match failure.split_once(": ") {
-                    Some(("make", reason)) => (Stage::Make, reason),
-                    Some(("start", reason)) => (Stage::Start, reason),
-                    _ => (Stage::Start, failure),
-                };
-                outcome = Outcome::Failed { stage, reason: reason.to_owned() };
+                outcome = Err(match failure.split_once(": ") {
+                    Some(("mke2fs", reason)) => (Step::Mke2fs, reason.to_owned()),
+                    Some(("boot", reason)) => (Step::Boot, reason.to_owned()),
+                    _ => (Step::Boot, failure.to_owned()),
+                });
             }
         }
         outcome
@@ -646,7 +638,7 @@ mod tests {
     // builder line printed: none, started, failed with the reason, or made.
     #[hegel::test]
     fn builder_jobs_and_outcomes_read_back(tc: hegel::TestCase) {
-        use builder::{Job, Outcome, outcome};
+        use builder::{Job, Step, outcome};
         let inodes = tc.draw(gs::optional(gs::integers::<u64>().min_value(1)));
         let job = Job { inodes };
         let line = job.command_line();
@@ -657,14 +649,13 @@ mod tests {
         assert_eq!(Job::decode(&format!("{line} drydock.build=empty")), Err(ConfigError::Repeated("build")));
         assert!(matches!(Job::decode("drydock.build=tar:0"), Err(ConfigError::Invalid { key: "build", .. })));
         let boot = "[    0.000000] Linux version 6.18\r\n";
-        assert_eq!(outcome(boot), Outcome::NotStarted);
+        assert_eq!(outcome(boot).unwrap_err().0, Step::Boot);
         let started = format!("{boot}{}\r\n", builder::STARTED);
-        assert_eq!(outcome(&started), Outcome::Unfinished);
-        let failed =
-            format!("{started}mke2fs: Not enough space\n{}\n", builder::failed(builder::Stage::Make, "mke2fs exited with status 1"));
-        assert_eq!(outcome(&failed), Outcome::Failed { stage: builder::Stage::Make, reason: "mke2fs exited with status 1".into() });
-        let unready = format!("{started}{}\n", builder::failed(builder::Stage::Start, "wait for the drives: EIO"));
-        assert_eq!(outcome(&unready), Outcome::Failed { stage: builder::Stage::Start, reason: "wait for the drives: EIO".into() });
-        assert_eq!(outcome(&format!("{started}{}\n", builder::MADE)), Outcome::Made);
+        assert_eq!(outcome(&started).unwrap_err().0, Step::Mke2fs);
+        let failed = format!("{started}mke2fs: Not enough space\n{}\n", builder::failed(Step::Mke2fs, "mke2fs exited with status 1"));
+        assert_eq!(outcome(&failed), Err((Step::Mke2fs, "mke2fs exited with status 1".into())));
+        let unready = format!("{started}{}\n", builder::failed(Step::Boot, "wait for the drives: EIO"));
+        assert_eq!(outcome(&unready), Err((Step::Boot, "wait for the drives: EIO".into())));
+        assert_eq!(outcome(&format!("{started}{}\n", builder::MADE)), Ok(()));
     }
 }

@@ -133,26 +133,7 @@ impl Exit {
     }
 }
 
-/// The step of making a filesystem in the builder VM that failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuildStep {
-    /// The builder VM never got as far as mke2fs: creating or starting it,
-    /// its kernel and initramfs, or the guest's mounts and drives.
-    Boot,
-    /// mke2fs in the guest, or the guest stopping while it ran.
-    Mke2fs,
-    /// Taking the made disk back: checking it and storing it in the cache.
-    CopyBack,
-}
-impl std::fmt::Display for BuildStep {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Boot => "boot",
-            Self::Mke2fs => "mke2fs",
-            Self::CopyBack => "the copy back",
-        })
-    }
-}
+pub use drydock_init::builder::Step as BuildStep;
 
 /// A builder run that made no filesystem: the step, why, and what the guest
 /// printed on its console.
@@ -185,19 +166,16 @@ impl BuildFailure {
 /// compute system exited (`None`: it did not finish in time). It made the
 /// filesystem only when it said so and then reset itself.
 pub fn judge(console: &str, exit: Option<&Exit>) -> Result<(), BuildFailure> {
-    use drydock_init::builder::{Outcome, Stage, outcome};
     let ended = match exit {
         Some(exit) => format!("it exited ({})", exit.words()),
         None => "it did not finish within build_seconds".to_owned(),
     };
-    let fail = |step, reason: String| Err(BuildFailure::new(step, reason, console));
-    match outcome(console) {
-        Outcome::Made if exit.is_some_and(|e| e.cause() == GoneCause::GuestPoweredOff) => Ok(()),
-        Outcome::Made => fail(BuildStep::Mke2fs, format!("the filesystem was made, but {ended} before the guest reset")),
-        Outcome::NotStarted => fail(BuildStep::Boot, format!("the builder never started (its kernel or initramfs failed); {ended}")),
-        Outcome::Failed { stage: Stage::Start, reason } => fail(BuildStep::Boot, reason),
-        Outcome::Failed { stage: Stage::Make, reason } => fail(BuildStep::Mke2fs, reason),
-        Outcome::Unfinished => fail(BuildStep::Mke2fs, format!("the builder stopped before saying how mke2fs went; {ended}")),
+    match drydock_init::builder::outcome(console) {
+        Ok(()) if exit.is_some_and(|e| e.cause() == GoneCause::GuestPoweredOff) => Ok(()),
+        Ok(()) => {
+            Err(BuildFailure::new(BuildStep::Mke2fs, format!("the filesystem was made, but {ended} before the guest reset"), console))
+        }
+        Err((step, reason)) => Err(BuildFailure::new(step, format!("{reason}; {ended}"), console)),
     }
 }
 
@@ -259,7 +237,7 @@ mod tests {
     // out of time on the way; and it carries the end of the console.
     #[test]
     fn builder_runs_are_judged_by_their_console_and_exit() {
-        use drydock_init::builder::{MADE, STARTED, Stage, failed};
+        use drydock_init::builder::{MADE, STARTED, failed};
         let reset = Exit { exit_type: Some("GracefulExit".into()), ..Exit::default() };
         let crashed = Exit { status: -1070137082, exit_type: Some("UnexpectedExit".into()), ..Exit::default() };
         let made = format!("{STARTED}\r\n{MADE}\r\n");
@@ -267,10 +245,11 @@ mod tests {
         let step = |console: &str, exit: Option<&Exit>| judge(console, exit).unwrap_err().step;
         assert_eq!(step(&made, Some(&crashed)), BuildStep::Mke2fs);
         assert_eq!(step("Kernel panic - not syncing: no init found\n", Some(&reset)), BuildStep::Boot);
-        assert_eq!(step(&format!("{STARTED}\n{}\n", failed(Stage::Start, "wait for the drives: EIO")), Some(&reset)), BuildStep::Boot);
-        let no_space = format!("{STARTED}\nmke2fs: Not enough space\n{}\n", failed(Stage::Make, "mke2fs exited with exit status: 1"));
+        assert_eq!(step(&format!("{STARTED}\n{}\n", failed(BuildStep::Boot, "wait for the drives: EIO")), Some(&reset)), BuildStep::Boot);
+        let no_space = format!("{STARTED}\nmke2fs: Not enough space\n{}\n", failed(BuildStep::Mke2fs, "mke2fs exited with exit status: 1"));
         let failure = judge(&no_space, Some(&reset)).unwrap_err();
-        assert_eq!((failure.step, failure.reason.as_str()), (BuildStep::Mke2fs, "mke2fs exited with exit status: 1"));
+        assert_eq!(failure.step, BuildStep::Mke2fs);
+        assert!(failure.reason.starts_with("mke2fs exited with exit status: 1; it exited"), "{}", failure.reason);
         let ProtocolError::Internal { reason, provider_error } = failure.error() else { panic!("an internal error") };
         assert!(reason.contains("failed at mke2fs") && provider_error.contains("Not enough space"), "{reason} / {provider_error}");
         assert_eq!(step(&format!("{STARTED}\n"), None), BuildStep::Mke2fs);
