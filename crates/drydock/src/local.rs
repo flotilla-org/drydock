@@ -101,15 +101,22 @@ pub fn socket_lock_path(socket: &Path, suffix: &str) -> PathBuf {
     path.push(suffix);
     PathBuf::from(path)
 }
-/// Options for a file of this user's alone, never opened through a symlink
-/// nor blocking on a FIFO: on Unix, mode 0600 if made, `O_NOFOLLOW` and
-/// `O_NONBLOCK` (which a regular file's reads and writes ignore). Windows
-/// has neither to set; see [`private_dir`].
+/// Options for a file of this user's alone, never opened through a link:
+/// on Unix, mode 0600 if made, `O_NOFOLLOW`, and `O_NONBLOCK` against a
+/// FIFO (a regular file's reads and writes ignore it). On Windows,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` opens a symlink or junction itself, which
+/// is no regular file, rather than its target; the file is private by its
+/// directory (see [`private_dir`]).
 pub(crate) fn private_file() -> std::fs::OpenOptions {
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     options
 }
 pub fn lock(path: &Path) -> Result<std::fs::File, String> {
