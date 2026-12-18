@@ -1,3 +1,5 @@
+> **This repository has moved into the flotilla monorepo, as `drydock/` in [flotilla-org/flotilla](https://github.com/flotilla-org/flotilla/tree/main/drydock).** Open pull requests there; pushes here are refused. Issues stay here for now.
+
 # drydock
 
 The substrate for just launching vessels: isolated environments for AI coding agents, on any provider.
